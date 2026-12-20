@@ -20,6 +20,7 @@ const state = {
   adminServicios: [],
   adminChats: [],
   adminQuotes: [],
+  ocrDrafts: [],
   lastAdminChatsHash: '',
   chatPollingTimer: null,
   webChatHistory: [],
@@ -977,6 +978,7 @@ async function loadAdminData() {
     renderAdminPaymentBreakdown();
     renderAdminCashRequests();
     populateManualServiceDropdown();
+    initOcrMonthDefault();
     renderAdminTurnosPorJornada();
     renderAdminCitas();
     renderAdminServices();
@@ -1786,6 +1788,7 @@ function switchAdminSection(section) {
   });
 
   const map = {
+    escaner: document.getElementById('adminSecEscaner'),
     notion: document.getElementById('adminSecNotion'),
     efectivo: document.getElementById('adminSecEfectivo'),
     cotizaciones: document.getElementById('adminSecCotizaciones'),
@@ -2213,6 +2216,394 @@ async function toggleServiceActive(id, nuevoActivo) {
     await loadAdminData();
   } catch (err) {
     alert(`Error: ${err.message}`);
+  }
+}
+
+// ============================================================================
+// 5B. ESCÁNER DE AGENDA FÍSICA CON GEMINI VISION -> SUPABASE + NOTION CALENDAR
+// ============================================================================
+function getDeviceLocalYmd() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function initOcrMonthDefault() {
+  const monthInput = document.getElementById('ocrMonthRef');
+  if (monthInput && !monthInput.value) {
+    monthInput.value = getDeviceLocalYmd().slice(0, 7);
+  }
+}
+
+function triggerOcrPhotoPicker() {
+  const input = document.getElementById('ocrPhotoInput');
+  if (input) {
+    input.value = '';
+    input.click();
+  }
+}
+
+function compressImageForOcr(file, maxWidth = 1600, quality = 0.86) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('No se pudo leer el archivo de imagen.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Formato de imagen no soportado.'));
+      img.onload = () => {
+        let w = img.naturalWidth || img.width;
+        let h = img.naturalHeight || img.height;
+        if (w > maxWidth) {
+          h = Math.round((h * maxWidth) / w);
+          w = maxWidth;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('No se pudo procesar la imagen en el navegador.'));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+        resolve({
+          base64: dataUrl.split(',')[1] || '',
+          mimeType: 'image/jpeg',
+          previewUrl: dataUrl,
+        });
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function handleOcrPhotosSelected(event) {
+  const files = Array.from(event.target?.files || []);
+  if (!files.length || !state.adminToken) return;
+
+  const statusBox = document.getElementById('ocrStatusBox');
+  const btn = document.getElementById('btnOcrSelectPhotos');
+  const monthRef = document.getElementById('ocrMonthRef')?.value || getDeviceLocalYmd().slice(0, 7);
+  const hint = (document.getElementById('ocrHint')?.value || '').trim();
+  const todayLocal = getDeviceLocalYmd();
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = `🔍 Analizando ${files.length} foto(s) con Gemini Vision...`;
+  }
+  if (statusBox) {
+    statusBox.classList.remove('hidden');
+  }
+
+  let totalAdded = 0;
+  const summaries = [];
+
+  try {
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      if (statusBox) {
+        statusBox.innerHTML = `<div class="loading-box">📸 Optimizando y leyendo foto ${i + 1} de ${files.length} (${escapeHtml(file.name)}) con Gemini Vision...</div>`;
+      }
+
+      const compressed = await compressImageForOcr(file);
+      const { res, data } = await fetchJsonSafe(
+        `${API_BASE}/api/admin/agenda-ocr`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${state.adminToken}`,
+          },
+          body: JSON.stringify({
+            image_base64: compressed.base64,
+            mime_type: compressed.mimeType,
+            reference_month: monthRef,
+            reference_today: todayLocal,
+            hint,
+          }),
+        },
+        32000
+      );
+
+      if (!res.ok || !data.ok) {
+        summaries.push(`⚠️ Foto ${i + 1}: ${data.error || 'No se pudo leer'}`);
+        continue;
+      }
+
+      const detected = Array.isArray(data.citas) ? data.citas : [];
+      detected.forEach((item) => {
+        state.ocrDrafts.push({
+          _uid: `ocr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          selected: true,
+          cliente_nombre: item.cliente_nombre || '',
+          cliente_telefono: item.cliente_telefono || '',
+          fecha_ymd: item.fecha_ymd || todayLocal,
+          hora_hhmm: item.hora_hhmm || '10:00',
+          servicio_id: Number(item.servicio_id || state.adminServicios[0]?.id || 1),
+          monto_cop: Number(item.monto_cop || 25000),
+          metodo_pago: item.metodo_pago || 'EFECTIVO',
+          estado: item.estado || 'CONFIRMADA',
+          notas: item.notas || '',
+          confianza: item.confianza || 'media',
+          texto_original: item.texto_original || '',
+        });
+      });
+
+      totalAdded += detected.length;
+      summaries.push(`✅ Foto ${i + 1}: ${data.resumen_pagina || `${detected.length} cita(s)`}`);
+    }
+
+    if (statusBox) {
+      statusBox.innerHTML = `
+        <div class="result-box" style="margin-top:0;">
+          <strong>🤖 Lectura completada (${totalAdded} cita/s nueva/s detectada/s)</strong>
+          <div style="margin-top:0.35rem; font-size:0.8rem;">${summaries.map((s) => `<div>${escapeHtml(s)}</div>`).join('')}</div>
+        </div>
+      `;
+    }
+    renderOcrDrafts();
+  } catch (err) {
+    if (statusBox) {
+      statusBox.innerHTML = `<div class="alert-error">Error leyendo fotos: ${escapeHtml(err.message)}</div>`;
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '📷 Tomar Foto o Subir Más Hojas de la Agenda';
+    }
+  }
+}
+
+function renderOcrDrafts() {
+  const container = document.getElementById('ocrResultsContainer');
+  const actionsBar = document.getElementById('ocrActionsBar');
+  const importBtn = document.getElementById('btnOcrImportAll');
+  if (!container) return;
+
+  if (state.ocrDrafts.length === 0) {
+    container.innerHTML = '';
+    actionsBar?.classList.add('hidden');
+    return;
+  }
+
+  actionsBar?.classList.remove('hidden');
+  const selectedCount = state.ocrDrafts.filter((d) => d.selected).length;
+  if (importBtn && !importBtn.disabled) {
+    importBtn.textContent = `✅ Guardar ${selectedCount} Cita(s) en Agenda y Subir a Notion`;
+  }
+
+  const activos = state.adminServicios.filter((s) => s.activo === 1);
+  const srvLista = activos.length > 0 ? activos : state.adminServicios;
+
+  container.innerHTML = state.ocrDrafts
+    .map((draft, idx) => {
+      const confBadge =
+        draft.confianza === 'alta'
+          ? '<span class="status-badge status-CONFIRMADA">🟢 Clara</span>'
+          : draft.confianza === 'baja'
+            ? '<span class="status-badge status-REEMBOLSO_MANUAL_PENDIENTE">🔴 Revisar</span>'
+            : '<span class="status-badge status-PENDIENTE_APROBACION">🟡 Verificar</span>';
+
+      const srvOptions = srvLista
+        .map(
+          (s) =>
+            `<option value="${s.id}" ${Number(s.id) === Number(draft.servicio_id) ? 'selected' : ''}>[${escapeHtml(s.categoria || 'General')}] ${escapeHtml(s.nombre)} (${formatCOP(s.precio_cop)})</option>`
+        )
+        .join('');
+
+      return `
+        <div class="ocr-draft-card ${draft.selected ? '' : 'ocr-draft-dimmed'}">
+          <div class="admin-item-header">
+            <label class="checkbox-inline" style="margin:0;">
+              <input type="checkbox" ${draft.selected ? 'checked' : ''} onchange="updateOcrDraftField(${idx}, 'selected', this.checked)" />
+              <strong>Cita #${idx + 1}</strong>
+            </label>
+            <div style="display:flex; gap:0.4rem; align-items:center;">
+              ${confBadge}
+              <button type="button" class="btn btn-danger-outline btn-sm" onclick="removeOcrDraft(${idx})">🗑️</button>
+            </div>
+          </div>
+          ${
+            draft.texto_original
+              ? `<div class="ocr-original-line">📝 Cuaderno: <em>"${escapeHtml(draft.texto_original)}"</em></div>`
+              : ''
+          }
+          <div class="form-row" style="margin-top:0.5rem;">
+            <div class="form-group" style="margin-bottom:0.55rem;">
+              <label>Nombre Clienta</label>
+              <input type="text" class="form-control" value="${escapeHtml(draft.cliente_nombre)}" onchange="updateOcrDraftField(${idx}, 'cliente_nombre', this.value)" />
+            </div>
+            <div class="form-group" style="margin-bottom:0.55rem;">
+              <label>WhatsApp (Opcional)</label>
+              <input type="tel" class="form-control" value="${escapeHtml(draft.cliente_telefono)}" placeholder="Ej: 3105551234" onchange="updateOcrDraftField(${idx}, 'cliente_telefono', this.value)" />
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group" style="margin-bottom:0.55rem;">
+              <label>Fecha</label>
+              <input type="date" class="form-control" value="${escapeHtml(draft.fecha_ymd)}" onchange="updateOcrDraftField(${idx}, 'fecha_ymd', this.value)" />
+            </div>
+            <div class="form-group" style="margin-bottom:0.55rem;">
+              <label>Hora</label>
+              <input type="time" class="form-control" value="${escapeHtml(draft.hora_hhmm)}" onchange="updateOcrDraftField(${idx}, 'hora_hhmm', this.value)" />
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group" style="margin-bottom:0.55rem;">
+              <label>Servicio</label>
+              <select class="form-control" onchange="updateOcrDraftService(${idx}, this.value)">${srvOptions}</select>
+            </div>
+            <div class="form-group" style="margin-bottom:0.55rem;">
+              <label>Valor (COP)</label>
+              <input type="number" class="form-control" min="1000" step="1000" value="${Number(draft.monto_cop || 0)}" onchange="updateOcrDraftField(${idx}, 'monto_cop', Number(this.value))" />
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group" style="margin-bottom:0.2rem;">
+              <label>Medio de Pago</label>
+              <select class="form-control" onchange="updateOcrDraftField(${idx}, 'metodo_pago', this.value)">
+                <option value="EFECTIVO" ${draft.metodo_pago === 'EFECTIVO' ? 'selected' : ''}>💵 Efectivo</option>
+                <option value="QR" ${draft.metodo_pago === 'QR' ? 'selected' : ''}>📲 Código QR</option>
+                <option value="TRANSFERENCIA" ${draft.metodo_pago === 'TRANSFERENCIA' ? 'selected' : ''}>🏦 Transferencia</option>
+                <option value="BOLD" ${draft.metodo_pago === 'BOLD' ? 'selected' : ''}>💳 Bold / Tarjeta</option>
+              </select>
+            </div>
+            <div class="form-group" style="margin-bottom:0.2rem;">
+              <label>Notas (se guardan en Notion)</label>
+              <input type="text" class="form-control" value="${escapeHtml(draft.notas)}" placeholder="Ej: Abonó $20.000 / Diseño francés" onchange="updateOcrDraftField(${idx}, 'notas', this.value)" />
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function updateOcrDraftField(idx, field, value) {
+  if (!state.ocrDrafts[idx]) return;
+  state.ocrDrafts[idx][field] = value;
+  if (field === 'selected') {
+    renderOcrDrafts();
+  }
+}
+
+function updateOcrDraftService(idx, newSrvId) {
+  if (!state.ocrDrafts[idx]) return;
+  const idNum = Number(newSrvId);
+  state.ocrDrafts[idx].servicio_id = idNum;
+  const srv = state.adminServicios.find((s) => Number(s.id) === idNum);
+  if (srv && (!state.ocrDrafts[idx].monto_cop || state.ocrDrafts[idx].monto_cop < 1000)) {
+    state.ocrDrafts[idx].monto_cop = srv.precio_cop;
+  }
+}
+
+function removeOcrDraft(idx) {
+  state.ocrDrafts.splice(idx, 1);
+  renderOcrDrafts();
+}
+
+function addEmptyOcrRow() {
+  const firstSrv = state.adminServicios.find((s) => s.activo === 1) || state.adminServicios[0];
+  state.ocrDrafts.push({
+    _uid: `manual_${Date.now()}`,
+    selected: true,
+    cliente_nombre: '',
+    cliente_telefono: '',
+    fecha_ymd: getDeviceLocalYmd(),
+    hora_hhmm: '10:00',
+    servicio_id: firstSrv?.id || 1,
+    monto_cop: firstSrv?.precio_cop || 25000,
+    metodo_pago: 'EFECTIVO',
+    estado: 'CONFIRMADA',
+    notas: '',
+    confianza: 'alta',
+    texto_original: '',
+  });
+  renderOcrDrafts();
+}
+
+function clearOcrDrafts() {
+  if (state.ocrDrafts.length > 0 && !confirm('¿Limpiar la lista de citas escaneadas?')) return;
+  state.ocrDrafts = [];
+  document.getElementById('ocrStatusBox')?.classList.add('hidden');
+  renderOcrDrafts();
+}
+
+async function handleOcrBulkImport() {
+  if (!state.adminToken) return;
+  const chosen = state.ocrDrafts.filter((d) => d.selected && d.cliente_nombre.trim());
+  if (chosen.length === 0) {
+    alert('Marca al menos una cita con nombre de clienta para guardar.');
+    return;
+  }
+
+  const btn = document.getElementById('btnOcrImportAll');
+  const BATCH_SIZE = 10;
+  let totalCreated = 0;
+  let totalSyncedNotion = 0;
+  let totalSkipped = 0;
+  const allErrors = [];
+
+  try {
+    for (let offset = 0; offset < chosen.length; offset += BATCH_SIZE) {
+      const slice = chosen.slice(offset, offset + BATCH_SIZE);
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = `⏳ Guardando ${offset + 1}-${Math.min(offset + BATCH_SIZE, chosen.length)} de ${chosen.length} en Agenda y Notion...`;
+      }
+
+      const { res, data } = await fetchJsonSafe(
+        `${API_BASE}/api/admin/citas/importar-lote`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${state.adminToken}`,
+          },
+          body: JSON.stringify({ citas: slice }),
+        },
+        30000
+      );
+
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'No se pudieron importar las citas.');
+      }
+
+      totalCreated += Number(data.created || 0);
+      totalSyncedNotion += Number(data.synced_notion || 0);
+      totalSkipped += Number(data.skipped_duplicates || 0);
+      if (Array.isArray(data.errors)) {
+        allErrors.push(...data.errors);
+      }
+    }
+
+    const errNote =
+      allErrors.length > 0
+        ? `\n\n⚠️ Avisos:\n${allErrors.slice(0, 5).join('\n')}`
+        : '';
+
+    alert(
+      `✅ ¡Importación completada!\n\n` +
+        `• Citas guardadas en agenda web: ${totalCreated}\n` +
+        `• Citas subidas a Notion Calendar: ${totalSyncedNotion}\n` +
+        `• Duplicadas omitidas: ${totalSkipped}${errNote}`
+    );
+
+    state.ocrDrafts = [];
+    renderOcrDrafts();
+    document.getElementById('ocrStatusBox')?.classList.add('hidden');
+    await loadAdminData();
+  } catch (err) {
+    alert(`Error importando citas: ${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      renderOcrDrafts();
+    }
   }
 }
 

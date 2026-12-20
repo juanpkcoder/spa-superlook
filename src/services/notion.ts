@@ -451,7 +451,8 @@ export async function ensureNotionDatabaseSchema(
 function buildNotionPropertiesForCita(
   cita: CitaConServicioRow,
   titlePropName: string,
-  origen?: 'Web' | 'WhatsApp Bot' | 'Panel Mamá' | 'Manual Notion'
+  origen?: 'Web' | 'WhatsApp Bot' | 'Panel Mamá' | 'Manual Notion',
+  notasExtra?: string
 ): Record<string, unknown> {
   const servicioNombre = cita.servicio_nombre || `Servicio #${cita.servicio_id}`;
   const cleanPhone = normalizeWhatsAppPhone(cita.cliente_telefono || '');
@@ -504,6 +505,10 @@ function buildNotionPropertiesForCita(
     props.Origen = { select: { name: origen } };
   }
 
+  if (notasExtra && notasExtra.trim()) {
+    props.Notas = { rich_text: [{ text: { content: notasExtra.trim().slice(0, 300) } }] };
+  }
+
   return props;
 }
 
@@ -513,7 +518,8 @@ function buildNotionPropertiesForCita(
 export async function syncCitaToNotion(
   env: Env,
   citaOrId: CitaConServicioRow | string,
-  origen?: 'Web' | 'WhatsApp Bot' | 'Panel Mamá' | 'Manual Notion'
+  origen?: 'Web' | 'WhatsApp Bot' | 'Panel Mamá' | 'Manual Notion',
+  notasExtra?: string
 ): Promise<{ ok: boolean; pageId?: string; skipped?: boolean; error?: string }> {
   const cfg = await resolveNotionConfig(env);
   if (cfg.source === 'none') {
@@ -571,7 +577,7 @@ export async function syncCitaToNotion(
       }
     }
 
-    const properties = buildNotionPropertiesForCita(cita, titlePropName, origen);
+    const properties = buildNotionPropertiesForCita(cita, titlePropName, origen, notasExtra);
 
     if (pageId) {
       const updateRes = await notionFetch<{ id: string }>(cfg.token, `/pages/${pageId}`, {

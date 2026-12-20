@@ -46,6 +46,7 @@ import {
   syncCitaToNotion,
   syncNotionBidirectional,
 } from '../services/notion';
+import { parseHandwrittenAgendaPhoto } from '../services/agenda-ocr';
 import {
   buildClientCitaUrl,
   checkRateLimit,
@@ -2018,4 +2019,234 @@ apiRoutes.post('/admin/notion/sync', async (c) => {
     status,
     summary,
   });
+});
+
+// ============================================================================
+// 8. ESCÁNER DE AGENDA FÍSICA CON GEMINI VISION + IMPORTACIÓN MASIVA A NOTION
+// ============================================================================
+
+/**
+ * POST /api/admin/agenda-ocr
+ * PROTEGIDO (Solo Admin): Recibe la foto de una hoja de agenda escrita a mano
+ * (comprimida desde el celular/tablet) y devuelve las citas detectadas listas para revisar.
+ */
+apiRoutes.post('/admin/agenda-ocr', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  let body: {
+    image_base64?: string;
+    mime_type?: string;
+    reference_month?: string;
+    reference_today?: string;
+    hint?: string;
+  };
+
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ ok: false, error: 'Cuerpo JSON inválido o imagen demasiado pesada.' }, 400);
+  }
+
+  if (!body.image_base64) {
+    return c.json({ ok: false, error: 'Debes enviar una foto válida de la agenda.' }, 400);
+  }
+
+  const ocrRes = await parseHandwrittenAgendaPhoto(c.env, {
+    imageBase64: body.image_base64,
+    mimeType: body.mime_type || 'image/jpeg',
+    referenceMonth: body.reference_month,
+    referenceTodayYmd: body.reference_today,
+    hint: body.hint,
+  });
+
+  if (!ocrRes.ok) {
+    return c.json({ ok: false, error: ocrRes.error || 'No se pudo leer la foto.' }, 502);
+  }
+
+  return c.json({
+    ok: true,
+    resumen_pagina: ocrRes.resumen_pagina,
+    model_used: ocrRes.model_used,
+    citas: ocrRes.citas,
+  });
+});
+
+/**
+ * POST /api/admin/citas/importar-lote
+ * PROTEGIDO (Solo Admin): Guarda en bloque las citas escaneadas/revisadas desde
+ * la agenda física en Supabase y las sube automáticamente al Notion Calendar de Mamá.
+ */
+apiRoutes.post('/admin/citas/importar-lote', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  let body: {
+    citas?: Array<{
+      cliente_nombre?: string;
+      cliente_telefono?: string;
+      servicio_id?: number;
+      fecha_ymd?: string;
+      hora_hhmm?: string;
+      monto_cop?: number;
+      metodo_pago?: string;
+      estado?: string;
+      notas?: string;
+    }>;
+  };
+
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ ok: false, error: 'Cuerpo JSON inválido' }, 400);
+  }
+
+  const items = Array.isArray(body.citas) ? body.citas.slice(0, 60) : [];
+  if (items.length === 0) {
+    return c.json({ ok: false, error: 'No enviaste ninguna cita para importar.' }, 400);
+  }
+
+  const { results: srvRows } = await c.env.DB.prepare(
+    'SELECT id, categoria, nombre, duracion_minutos, precio_cop FROM servicios ORDER BY activo DESC, id ASC'
+  ).all<ServicioRow>();
+  const srvList = srvRows || [];
+  const fallbackSrv = srvList[0];
+
+  if (!fallbackSrv) {
+    return c.json({ ok: false, error: 'No hay servicios registrados en la base de datos.' }, 400);
+  }
+
+  let created = 0;
+  let skippedDuplicates = 0;
+  let syncedNotion = 0;
+  const errors: string[] = [];
+  const metodosPermitidos = ['EFECTIVO', 'QR', 'TRANSFERENCIA', 'BOLD', 'WOMPI'];
+
+  for (let i = 0; i < items.length; i++) {
+    const raw = items[i];
+    try {
+      const clienteNombre = String(raw.cliente_nombre || '').trim();
+      const fechaYmd = String(raw.fecha_ymd || '').trim();
+      const horaHhmm = String(raw.hora_hhmm || '10:00').trim();
+
+      if (!clienteNombre || !/^\d{4}-\d{2}-\d{2}$/.test(fechaYmd) || !/^\d{2}:\d{2}$/.test(horaHhmm)) {
+        errors.push(`Fila #${i + 1} (${clienteNombre || 'sin nombre'}): fecha u hora inválida.`);
+        continue;
+      }
+
+      const srv = srvList.find((s) => s.id === Number(raw.servicio_id)) || fallbackSrv;
+      const startDate = new Date(`${fechaYmd}T${horaHhmm}:00-05:00`);
+      if (Number.isNaN(startDate.getTime())) {
+        errors.push(`Fila #${i + 1} (${clienteNombre}): fecha inválida.`);
+        continue;
+      }
+
+      const startIso = startDate.toISOString();
+      const endIso = new Date(startDate.getTime() + srv.duracion_minutos * 60 * 1000).toISOString();
+
+      // Evitar duplicados si se re-escanea la misma página (misma clienta y misma fecha/hora)
+      const duplicate = await c.env.DB.prepare(
+        `SELECT id FROM citas
+         WHERE LOWER(cliente_nombre) = LOWER(?1)
+           AND fecha_hora_inicio = ?2
+           AND estado != 'CANCELADA'
+         LIMIT 1`
+      )
+        .bind(clienteNombre, startIso)
+        .first<{ id: string }>();
+
+      if (duplicate) {
+        skippedDuplicates++;
+        continue;
+      }
+
+      const montoNum = Number(raw.monto_cop);
+      const montoTotal =
+        Number.isFinite(montoNum) && montoNum >= 1000 ? Math.round(montoNum) : srv.precio_cop;
+      const montoReembolso80 = Math.round(montoTotal * 0.8);
+      const metodoRaw = String(raw.metodo_pago || 'EFECTIVO').trim().toUpperCase();
+      const metodoPago = metodosPermitidos.includes(metodoRaw) ? metodoRaw : 'EFECTIVO';
+      const estado = raw.estado === 'PENDIENTE_PAGO' ? 'PENDIENTE_PAGO' : 'CONFIRMADA';
+      const cleanPhone = String(raw.cliente_telefono || '').replace(/\D/g, '') || '0000000000';
+      const citaId = crypto.randomUUID();
+      const refCode = `OCR-${citaId.slice(0, 8).toUpperCase()}`;
+      const createdAt = new Date().toISOString();
+      const notas = String(raw.notas || '').trim();
+
+      await c.env.DB.prepare(
+        `INSERT INTO citas (
+          id, cliente_nombre, cliente_telefono, servicio_id,
+          fecha_hora_inicio, fecha_hora_fin, estado,
+          monto_total, monto_reembolso_80, wompi_reference,
+          wompi_transaction_id, metodo_pago, recordatorio_24h, recordatorio_2h, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, ?13)`
+      )
+        .bind(
+          citaId,
+          clienteNombre,
+          cleanPhone,
+          srv.id,
+          startIso,
+          endIso,
+          estado,
+          montoTotal,
+          montoReembolso80,
+          refCode,
+          notas ? `OCR:${notas.slice(0, 80)}` : 'OCR-AGENDA',
+          metodoPago,
+          createdAt
+        )
+        .run();
+
+      created++;
+
+      const notionRes = await syncCitaToNotion(
+        c.env,
+        {
+          id: citaId,
+          cliente_nombre: clienteNombre,
+          cliente_telefono: cleanPhone,
+          servicio_id: srv.id,
+          servicio_nombre: srv.nombre,
+          servicio_categoria: srv.categoria,
+          fecha_hora_inicio: startIso,
+          fecha_hora_fin: endIso,
+          estado,
+          monto_total: montoTotal,
+          monto_reembolso_80: montoReembolso80,
+          wompi_reference: refCode,
+          wompi_transaction_id: 'OCR-AGENDA',
+          metodo_pago: metodoPago,
+          recordatorio_24h: 0,
+          recordatorio_2h: 0,
+          created_at: createdAt,
+        },
+        'Panel Mamá',
+        notas || undefined
+      );
+
+      if (notionRes.ok) {
+        syncedNotion++;
+      }
+    } catch (err) {
+      errors.push(
+        `Fila #${i + 1}: ${err instanceof Error ? err.message : 'Error guardando cita'}`
+      );
+    }
+  }
+
+  return c.json(
+    {
+      ok: true,
+      created,
+      skipped_duplicates: skippedDuplicates,
+      synced_notion: syncedNotion,
+      errors,
+    },
+    201
+  );
 });

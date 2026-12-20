@@ -86,14 +86,66 @@
         <!-- Selector rápido de secciones del Panel de Mamá -->
         <div class="admin-subtabs" role="tablist" aria-label="Secciones del panel de administración">
           <button type="button" class="admin-subtab active" data-section="all" onclick="switchAdminSection('all')">📋 Todo</button>
+          <button type="button" class="admin-subtab" data-section="escaner" onclick="switchAdminSection('escaner')">📸 Escáner IA</button>
           <button type="button" class="admin-subtab" data-section="notion" onclick="switchAdminSection('notion')">🗓️ Notion <span id="adminNotionStatusDot"></span></button>
           <button type="button" class="admin-subtab" data-section="efectivo" onclick="switchAdminSection('efectivo')">💵 Efectivo <span id="adminCashPendingBadge"></span></button>
-          <button type="button" class="admin-subtab" data-section="cotizaciones" onclick="switchAdminSection('cotizaciones')">📸 Cotizaciones <span id="adminQuotesPendingBadge"></span></button>
+          <button type="button" class="admin-subtab" data-section="cotizaciones" onclick="switchAdminSection('cotizaciones')">💅 Cotizaciones <span id="adminQuotesPendingBadge"></span></button>
           <button type="button" class="admin-subtab" data-section="turnos" onclick="switchAdminSection('turnos')">🌅 Turnos</button>
           <button type="button" class="admin-subtab" data-section="caja" onclick="switchAdminSection('caja')">🧾 Ingreso / QR</button>
           <button type="button" class="admin-subtab" data-section="chats" onclick="switchAdminSection('chats')">💬 Chats</button>
           <button type="button" class="admin-subtab" data-section="tickets" onclick="switchAdminSection('tickets')">🎟️ Tickets</button>
           <button type="button" class="admin-subtab" data-section="servicios" onclick="switchAdminSection('servicios')">✨ Servicios</button>
+        </div>
+
+        <!-- 1A. Escáner de Fotos de Agenda Física con Gemini Vision -> Supabase + Notion Calendar -->
+        <div id="adminSecEscaner" class="card card-pink admin-panel-sec" style="margin-bottom: 1.35rem;">
+          <div class="card-header">
+            <div>
+              <h3>📸 Escáner de Agenda Física con IA (Celular / Tablet)</h3>
+              <p class="card-subtitle">Toma foto o sube páginas del cuaderno de tu mamá: Gemini Vision lee la letra a mano, te muestra cada cita para revisar o corregir, y en 1 toque las sube todas a la web y al Notion Calendar.</p>
+            </div>
+          </div>
+
+          <div class="service-admin-form" style="margin-bottom: 1rem;">
+            <div class="form-row">
+              <div class="form-group">
+                <label for="ocrMonthRef">Mes y Año de la hoja</label>
+                <input type="month" id="ocrMonthRef" class="form-control" />
+              </div>
+              <div class="form-group">
+                <label for="ocrHint">Pista opcional para la IA</label>
+                <input type="text" id="ocrHint" class="form-control" placeholder="Ej: Esta hoja es de esta semana / son solo tardes" />
+              </div>
+            </div>
+
+            <div class="ocr-upload-row">
+              <input
+                type="file"
+                id="ocrPhotoInput"
+                accept="image/*"
+                multiple
+                class="hidden"
+                onchange="handleOcrPhotosSelected(event)"
+              />
+              <button type="button" id="btnOcrSelectPhotos" class="btn btn-primary btn-block btn-animated" onclick="triggerOcrPhotoPicker()">
+                📷 Tomar Foto o Subir Hojas de la Agenda
+              </button>
+            </div>
+            <div style="font-size:0.75rem; color:var(--neutral-500); margin-top:0.45rem;">
+              💡 Consejo: toma la foto con buena luz y de frente (puedes subir varias fotos seguidas). Antes de guardar podrás corregir cualquier nombre, hora o precio.
+            </div>
+          </div>
+
+          <div id="ocrStatusBox" class="hidden" style="margin-bottom:0.9rem;"></div>
+          <div id="ocrResultsContainer" class="ocr-results-list"></div>
+
+          <div id="ocrActionsBar" class="ocr-actions-bar hidden">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="addEmptyOcrRow()">➕ Agregar Cita Manual</button>
+            <button type="button" class="btn btn-danger-outline btn-sm" onclick="clearOcrDrafts()">🗑️ Limpiar</button>
+            <button type="button" id="btnOcrImportAll" class="btn btn-success btn-block btn-animated" onclick="handleOcrBulkImport()">
+              ✅ Guardar Citas Seleccionadas en Agenda y Notion
+            </button>
+          </div>
         </div>
 
         <!-- 1B0. Conexión directa y sincronización bidireccional con Notion / Notion Calendar -->
