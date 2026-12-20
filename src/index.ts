@@ -11,6 +11,7 @@ import { webhookRoutes } from './routes/webhooks';
 import { processScheduledReminders } from './cron/reminders';
 import { createSupabaseD1Adapter } from './services/supabase-d1';
 import { isValidAdminRequest, timingSafeEqualStr } from './services/security';
+import { resolveNotionConfig } from './services/notion';
 
 export const app = new Hono<{ Bindings: Env }>();
 
@@ -38,6 +39,7 @@ function readMergedEnv(cfEnv: Partial<Env> | undefined): Env {
       hasProc ? process.env.ADMIN_PHONE : undefined,
       '573102319617'
     ),
+    ADMIN_PHONES: pick(cfEnv?.ADMIN_PHONES, hasProc ? process.env.ADMIN_PHONES : undefined),
     WOMPI_BASE_URL: pick(
       cfEnv?.WOMPI_BASE_URL,
       hasProc ? process.env.WOMPI_BASE_URL : undefined,
@@ -49,6 +51,15 @@ function readMergedEnv(cfEnv: Partial<Env> | undefined): Env {
       hasProc ? process.env.SUPABASE_SERVICE_ROLE_KEY : undefined
     ),
     CRON_SECRET: pick(cfEnv?.CRON_SECRET, hasProc ? process.env.CRON_SECRET : undefined),
+    NOTION_TOKEN: pick(cfEnv?.NOTION_TOKEN, hasProc ? process.env.NOTION_TOKEN : undefined),
+    NOTION_DATABASE_ID: pick(
+      cfEnv?.NOTION_DATABASE_ID,
+      hasProc ? process.env.NOTION_DATABASE_ID : undefined
+    ),
+    NOTION_WEBHOOK_SECRET: pick(
+      cfEnv?.NOTION_WEBHOOK_SECRET,
+      hasProc ? process.env.NOTION_WEBHOOK_SECRET : undefined
+    ),
     ADMIN_DASHBOARD_SECRET: pick(
       cfEnv?.ADMIN_DASHBOARD_SECRET,
       hasProc ? process.env.ADMIN_DASHBOARD_SECRET : undefined
@@ -168,7 +179,8 @@ app.use(
 );
 
 // Endpoint de salud y metadatos públicos del servicio
-app.get('/api/info', (c) => {
+app.get('/api/info', async (c) => {
+  const notionCfg = await resolveNotionConfig(c.env);
   return c.json({
     ok: true,
     negocio: NOMBRE_OFICIAL_NEGOCIO,
@@ -182,6 +194,8 @@ app.get('/api/info', (c) => {
     whatsapp_token_ready: Boolean(c.env.WHATSAPP_ACCESS_TOKEN),
     gemini_ready: Boolean(c.env.GEMINI_API_KEY),
     payments_ready: Boolean(c.env.BOLD_IDENTITY_KEY || c.env.WOMPI_PUBLIC_KEY),
+    notion_configured: notionCfg.source !== 'none',
+    cash_requests_enabled: true,
   });
 });
 
@@ -225,6 +239,11 @@ app.all('*', async (c) => {
     );
   }
   if (c.env.ASSETS) {
+    // Soportar puerta de enlace limpia /panel-mama y /mama en Cloudflare Workers Assets
+    if (c.req.path === '/panel-mama' || c.req.path === '/mama') {
+      const panelUrl = new URL('/panel-mama.html', c.req.url);
+      return c.env.ASSETS.fetch(new Request(panelUrl.toString()));
+    }
     const assetRes = await c.env.ASSETS.fetch(c.req.raw);
     if (assetRes.status === 404) {
       const notFoundUrl = new URL('/404.html', c.req.url);

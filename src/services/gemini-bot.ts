@@ -10,9 +10,11 @@ import {
 } from '../types';
 import { createWompiPaymentLink } from './wompi';
 import { createBoldPaymentLink } from './bold';
-import { sendWhatsAppText } from './whatsapp';
+import { sendWhatsAppText, notifyAdminPhonesText } from './whatsapp';
 import { buildClientCitaUrl } from './security';
 import { createQuoteAndNotifyAdmin } from './quotes';
+import { calcularBloquesDisponiblesFast, findBookingConflict } from './availability';
+import { syncCitaToNotion } from './notion';
 
 export interface AttachedImageInput {
   base64?: string;
@@ -123,56 +125,14 @@ function buildColombiaCalendarContext(): string {
 
 /**
  * Calcula los bloques horarios disponibles en una fecha dada (YYYY-MM-DD)
- * filtrando citas en estado CONFIRMADA o PENDIENTE_PAGO creadas hace menos de 20 minutos.
+ * filtrando horas pasadas de hoy (hora Colombia) y citas activas (confirmadas, pago online 20m, efectivo 2h).
  */
 export async function calcularBloquesDisponibles(
   db: D1Database,
   fechaYmd: string,
   duracionMinutos: number
 ): Promise<string[]> {
-  const dayStart = `${fechaYmd}T00:00:00.000Z`;
-  const dayEnd = `${fechaYmd}T23:59:59.999Z`;
-  const cutoff20MinAgo = new Date(Date.now() - 20 * 60 * 1000).toISOString();
-
-  const { results: citasOcupadas } = await db
-    .prepare(
-      `SELECT fecha_hora_inicio, fecha_hora_fin, estado, created_at
-       FROM citas
-       WHERE fecha_hora_inicio <= ?1
-         AND fecha_hora_fin >= ?2
-         AND (
-           estado = 'CONFIRMADA'
-           OR (estado = 'PENDIENTE_PAGO' AND created_at > ?3)
-         )`
-    )
-    .bind(dayEnd, dayStart, cutoff20MinAgo)
-    .all<Pick<CitaRow, 'fecha_hora_inicio' | 'fecha_hora_fin' | 'estado' | 'created_at'>>();
-
-  // Franja operativa para agendar reservas previas en Colombia (08:00 a 18:00 hora local -05:00)
-  const openHour = 8;
-  const closeHour = 18;
-  const stepMinutes = 30;
-  const bloquesDisponibles: string[] = [];
-
-  for (let mins = openHour * 60; mins + duracionMinutos <= closeHour * 60; mins += stepMinutes) {
-    const hh = String(Math.floor(mins / 60)).padStart(2, '0');
-    const mm = String(mins % 60).padStart(2, '0');
-    const slotStartIso = new Date(`${fechaYmd}T${hh}:${mm}:00-05:00`).toISOString();
-    const slotStartMs = new Date(slotStartIso).getTime();
-    const slotEndMs = slotStartMs + duracionMinutos * 60 * 1000;
-
-    const hayCruce = (citasOcupadas || []).some((cita) => {
-      const cStart = new Date(cita.fecha_hora_inicio).getTime();
-      const cEnd = new Date(cita.fecha_hora_fin).getTime();
-      return slotStartMs < cEnd && cStart < slotEndMs;
-    });
-
-    if (!hayCruce) {
-      bloquesDisponibles.push(`${hh}:${mm}`);
-    }
-  }
-
-  return bloquesDisponibles;
+  return calcularBloquesDisponiblesFast(db, fechaYmd, duracionMinutos);
 }
 
 /**
@@ -206,11 +166,9 @@ export async function sendQuoteAlertToAdmin(
     `• *Detalle / Diseño solicitado:* ${params.descripcionDiseno}\n` +
     (params.fechaTentativa ? `• *Fecha tentativa:* ${params.fechaTentativa}\n` : '') +
     (params.estimadoOrientativo ? `• *Referencia catálogo:* ${params.estimadoOrientativo}\n` : '') +
-    `\n💡 Puedes responder directo desde tu Panel Privado (${env.DASHBOARD_URL || 'https://spa-superlook.vercel.app'}/?admin=1) o tocando el enlace de WhatsApp.`;
+    `\n💡 Puedes responder directo desde tu Panel Privado (${env.DASHBOARD_URL || 'https://spa-superlook.vercel.app'}/panel-mama) o tocando el enlace de WhatsApp.`;
 
-  if (env.ADMIN_PHONE) {
-    await sendWhatsAppText(env, env.ADMIN_PHONE, adminMsg);
-  }
+  await notifyAdminPhonesText(env, adminMsg);
   return { ok: true };
 }
 
@@ -465,21 +423,8 @@ async function executeBotTool(
     const fechaHoraFinIso = new Date(
       startDate.getTime() + servicio.duracion_minutos * 60 * 1000
     ).toISOString();
-    const cutoff20MinAgo = new Date(Date.now() - 20 * 60 * 1000).toISOString();
-
     // REQUISITO 3D: Verificar solapamiento de horarios justo antes de insertar en D1/Supabase
-    const conflicto = await env.DB.prepare(
-      `SELECT id, estado FROM citas
-       WHERE fecha_hora_inicio < ?1
-         AND fecha_hora_fin > ?2
-         AND (
-           estado = 'CONFIRMADA'
-           OR (estado = 'PENDIENTE_PAGO' AND created_at > ?3)
-         )
-       LIMIT 1`
-    )
-      .bind(fechaHoraFinIso, fechaHoraInicioIso, cutoff20MinAgo)
-      .first<Pick<CitaRow, 'id' | 'estado'>>();
+    const conflicto = await findBookingConflict(env.DB, fechaHoraInicioIso, fechaHoraFinIso);
 
     if (conflicto) {
       const alternativas = await calcularBloquesDisponibles(
@@ -585,6 +530,31 @@ async function executeBotTool(
       manageLink: linkGestionCita,
       pasarela: useBold ? 'Bold' : 'Wompi',
     };
+
+    // Sincronizar con la agenda de Notion de Mamá sin bloquear al usuario
+    syncCitaToNotion(
+      env,
+      {
+        id: citaId,
+        cliente_nombre: clienteNombre,
+        cliente_telefono: clienteTelefono,
+        servicio_id: servicio.id,
+        servicio_nombre: serviceDisplayName,
+        servicio_categoria: servicio.categoria,
+        fecha_hora_inicio: fechaHoraInicioIso,
+        fecha_hora_fin: fechaHoraFinIso,
+        estado: 'PENDIENTE_PAGO',
+        monto_total: montoTotal,
+        monto_reembolso_80: montoReembolso80,
+        wompi_reference: finalReference,
+        wompi_transaction_id: null,
+        metodo_pago: useBold ? 'BOLD' : 'WOMPI',
+        recordatorio_24h: 0,
+        recordatorio_2h: 0,
+        created_at: createdAt,
+      },
+      origin === 'WhatsApp Bot' ? 'WhatsApp Bot' : 'Web'
+    ).catch(() => {});
 
     return {
       ok: true,

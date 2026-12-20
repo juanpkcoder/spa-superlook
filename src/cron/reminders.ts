@@ -5,9 +5,10 @@ import {
   formatCOP,
   NOMBRE_OFICIAL_NEGOCIO,
 } from '../types';
-import { sendWhatsAppTemplate, sendWhatsAppText } from '../services/whatsapp';
+import { notifyAdminPhonesText, sendWhatsAppTemplate } from '../services/whatsapp';
 import { buildClientCitaUrl } from '../services/security';
 import { parseChatSession } from '../services/gemini-bot';
+import { syncNotionBidirectional, NotionSyncSummary } from '../services/notion';
 
 export interface RemindersExecutionSummary {
   checkedCount: number;
@@ -15,6 +16,7 @@ export interface RemindersExecutionSummary {
   sent2hCount: number;
   sentMaintenanceNails25dCount: number;
   sentMaintenanceHair30dCount: number;
+  notionSync?: NotionSyncSummary;
 }
 
 const UBICACION_ATENCION =
@@ -85,6 +87,12 @@ function detectMaintenanceCadence(
 export async function processScheduledReminders(
   env: Env
 ): Promise<RemindersExecutionSummary> {
+  // Sincronizar primero citas manuales que Mamá haya anotado en Notion antes de enviar recordatorios
+  const notionSync = await syncNotionBidirectional(env, {
+    minIntervalMs: 0,
+    includePush: false,
+  }).catch(() => undefined);
+
   const now = new Date();
   const nowIso = now.toISOString();
   const in25HoursIso = new Date(now.getTime() + 25 * 60 * 60 * 1000).toISOString();
@@ -139,13 +147,10 @@ export async function processScheduledReminders(
         textoCliente2h
       );
 
-      if (env.ADMIN_PHONE) {
-        await sendWhatsAppText(
-          env,
-          env.ADMIN_PHONE,
-          `🔔 *[${NOMBRE_OFICIAL_NEGOCIO} - Cita en 2h]*\nCliente: ${cita.cliente_nombre} (${cita.cliente_telefono})\nServicio: ${servicioNombre}\nInicio: ${cita.fecha_hora_inicio}\nID Cita: ${cita.id}`
-        );
-      }
+      await notifyAdminPhonesText(
+        env,
+        `🔔 *[${NOMBRE_OFICIAL_NEGOCIO} - Cita en 2h]*\nCliente: ${cita.cliente_nombre} (${cita.cliente_telefono})\nServicio: ${servicioNombre}\nInicio: ${cita.fecha_hora_inicio}\nID Cita: ${cita.id}`
+      );
 
       await env.DB.prepare('UPDATE citas SET recordatorio_2h = 1 WHERE id = ?1')
         .bind(cita.id)
@@ -179,13 +184,10 @@ export async function processScheduledReminders(
         textoCliente24h
       );
 
-      if (env.ADMIN_PHONE) {
-        await sendWhatsAppText(
-          env,
-          env.ADMIN_PHONE,
-          `📅 *[${NOMBRE_OFICIAL_NEGOCIO} - Recordatorio 24h Enviado]*\nCliente: ${cita.cliente_nombre} (${cita.cliente_telefono})\nServicio: ${servicioNombre}\nInicio: ${cita.fecha_hora_inicio}\nID Cita: ${cita.id}`
-        );
-      }
+      await notifyAdminPhonesText(
+        env,
+        `📅 *[${NOMBRE_OFICIAL_NEGOCIO} - Recordatorio 24h Enviado]*\nCliente: ${cita.cliente_nombre} (${cita.cliente_telefono})\nServicio: ${servicioNombre}\nInicio: ${cita.fecha_hora_inicio}\nID Cita: ${cita.id}`
+      );
 
       await env.DB.prepare('UPDATE citas SET recordatorio_24h = 1 WHERE id = ?1')
         .bind(cita.id)
@@ -299,16 +301,13 @@ export async function processScheduledReminders(
         .bind(fullPhone, JSON.stringify(session), nowIso)
         .run();
 
-      if (env.ADMIN_PHONE) {
-        await sendWhatsAppText(
-          env,
-          env.ADMIN_PHONE,
-          `🔄 *[${NOMBRE_OFICIAL_NEGOCIO} - Recordatorio de Mantenimiento ${cadence.days} días Enviado]*\n` +
-            `• Cliente: ${pastCita.cliente_nombre} (+${fullPhone})\n` +
-            `• Servicio: ${servicioNombre}\n` +
-            `• Si confirma por chat, el Bot le agendará automáticamente.`
-        );
-      }
+      await notifyAdminPhonesText(
+        env,
+        `🔄 *[${NOMBRE_OFICIAL_NEGOCIO} - Recordatorio de Mantenimiento ${cadence.days} días Enviado]*\n` +
+          `• Cliente: ${pastCita.cliente_nombre} (+${fullPhone})\n` +
+          `• Servicio: ${servicioNombre}\n` +
+          `• Si confirma por chat, el Bot le agendará automáticamente.`
+      );
 
       if (cadence.type === 'UNAS') {
         sentMaintenanceNails25dCount++;
@@ -324,5 +323,6 @@ export async function processScheduledReminders(
     sent2hCount,
     sentMaintenanceNails25dCount,
     sentMaintenanceHair30dCount,
+    notionSync,
   };
 }

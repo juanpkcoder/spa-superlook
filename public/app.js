@@ -7,9 +7,14 @@ const API_BASE = window.SUPERLOOK_API_BASE || '';
 const state = {
   servicios: [],
   selectedCategoria: 'Todas',
+  searchQuery: '',
   selectedServicioId: null,
   selectedFecha: '',
   selectedHora: '',
+  selectedPaymentMethod: 'BOLD',
+  availabilityCache: new Map(), // fechaYmd -> { fetchedAt, busyBlocks }
+  slotsAbortController: null,
+  notionConfigured: false,
   adminToken: sessionStorage.getItem('superlook_admin_token') || '',
   adminCitas: [],
   adminServicios: [],
@@ -19,6 +24,41 @@ const state = {
   chatPollingTimer: null,
   webChatHistory: [],
 };
+
+const AVAILABILITY_CACHE_TTL_MS = 45000;
+
+function normalizeSearchText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
+
+async function fetchJsonSafe(url, options = {}, timeoutMs = 9500) {
+  const controller = new AbortController();
+  const externalSignal = options.signal;
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', () => controller.abort(), { once: true });
+    }
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      data = { ok: false, error: `Respuesta inesperada del servidor (HTTP ${res.status}).` };
+    }
+    return { res, data };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function formatCOP(valor) {
   return new Intl.NumberFormat('es-CO', {
@@ -52,8 +92,17 @@ function formatDateTimeLocal(isoString) {
   });
 }
 
-// Cambia entre las 3 vistas: 'reservar', 'micita', 'admin'
+function isAdminStandalonePage() {
+  return document.body?.dataset?.page === 'admin';
+}
+
+// Cambia entre vistas en la página pública ('reservar', 'micita') o redirige al portal privado
 function switchView(view) {
+  if (view === 'admin' && !isAdminStandalonePage()) {
+    window.location.href = '/panel-mama';
+    return;
+  }
+
   const views = {
     reservar: document.getElementById('viewReservar'),
     micita: document.getElementById('viewMiCita'),
@@ -66,12 +115,13 @@ function switchView(view) {
   };
 
   Object.keys(views).forEach((k) => {
+    if (!views[k]) return;
     if (k === view) {
       views[k].classList.remove('hidden');
-      tabs[k].classList.add('active');
+      tabs[k]?.classList.add('active');
     } else {
       views[k].classList.add('hidden');
-      tabs[k].classList.remove('active');
+      tabs[k]?.classList.remove('active');
     }
   });
 
@@ -80,15 +130,72 @@ function switchView(view) {
     fab.classList.toggle('hidden', view === 'admin');
   }
 
+  const mobileBar = document.getElementById('mobileSelectedBar');
+  if (mobileBar && view !== 'reservar') {
+    mobileBar.classList.add('hidden');
+  } else if (view === 'reservar') {
+    updateMobileSelectedBar();
+  }
+
   if (view === 'admin') {
     checkAndLoadAdminPanel();
   }
 }
 
+function initMobileBookingObserver() {
+  const bookingCard = document.getElementById('bookingCard');
+  const mobileBar = document.getElementById('mobileSelectedBar');
+  if (!bookingCard || !mobileBar || typeof IntersectionObserver === 'undefined') return;
+
+  const observer = new IntersectionObserver(
+    (entries) => {
+      const entry = entries[0];
+      const reservarVisible = !document.getElementById('viewReservar')?.classList.contains('hidden');
+      const shouldShow =
+        reservarVisible &&
+        window.innerWidth <= 960 &&
+        Boolean(state.selectedServicioId) &&
+        !entry.isIntersecting;
+      mobileBar.classList.toggle('hidden', !shouldShow);
+    },
+    { threshold: 0.12 }
+  );
+  observer.observe(bookingCard);
+}
+
+function scrollToBookingForm() {
+  const bookingCard = document.getElementById('bookingCard');
+  if (!bookingCard) return;
+  bookingCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const banner = document.getElementById('selectedServiceSummary');
+  if (banner) {
+    banner.classList.remove('pulse-highlight');
+    void banner.offsetWidth;
+    banner.classList.add('pulse-highlight');
+  }
+}
+
 // ============================================================================
-// 1. INICIALIZACIÓN Y DETECCIÓN DE LINK FIRMADO (?cita=UUID&token=HMAC)
+// 1. INICIALIZACIÓN Y DETECCIÓN DE PORTAL PRIVADO (/panel-mama) O TICKET HMAC
 // ============================================================================
 async function initApp() {
+  // Puerta de enlace privada exclusiva de Mamá (/panel-mama)
+  if (isAdminStandalonePage()) {
+    await checkAndLoadAdminPanel();
+    return;
+  }
+
+  const params = new URLSearchParams(window.location.search);
+  const citaParam = params.get('cita');
+  const tokenParam = params.get('token');
+  const adminParam = params.get('admin');
+
+  // Compatibilidad con enlaces antiguos /?admin=1 o #admin -> redirigir a puerta propia /panel-mama
+  if (adminParam === '1' || window.location.hash === '#admin') {
+    window.location.replace('/panel-mama');
+    return;
+  }
+
   const today = getTodayBogotaYmd();
   state.selectedFecha = today;
   const dateInput = document.getElementById('inputFecha');
@@ -99,21 +206,13 @@ async function initApp() {
 
   await loadPublicServices();
   initCookieBanner();
-
-  // Verificar si la clienta abrió un link firmado desde WhatsApp (?cita=UUID&token=HMAC)
-  // o si tu mamá entró directo con ?admin=1
-  const params = new URLSearchParams(window.location.search);
-  const citaParam = params.get('cita');
-  const tokenParam = params.get('token');
-  const adminParam = params.get('admin');
+  initMobileBookingObserver();
 
   if (citaParam && tokenParam) {
     document.getElementById('inputLookupCitaId').value = citaParam;
     document.getElementById('inputLookupToken').value = tokenParam;
     switchView('micita');
     await fetchAndRenderPrivateCita(citaParam, tokenParam);
-  } else if (adminParam === '1' || window.location.hash === '#admin') {
-    switchView('admin');
   } else if (window.location.hash === '#micita') {
     switchView('micita');
   }
@@ -134,12 +233,15 @@ function acceptCookies() {
 }
 
 // ============================================================================
-// 2. CATÁLOGO PÚBLICO Y AGENDAMIENTO BAJO RESERVA PREVIA
+// 2. CATÁLOGO PÚBLICO Y AGENDAMIENTO DIRECTO (OPTIMIZADO SIN CUELGUES)
 // ============================================================================
 async function loadPublicServices() {
+  const catalogEl = document.getElementById('servicesCatalogList');
   try {
-    const res = await fetch(`${API_BASE}/api/servicios`);
-    const data = await res.json();
+    const { res, data } = await fetchJsonSafe(`${API_BASE}/api/servicios`, {}, 9000);
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || `Error del servidor (HTTP ${res.status})`);
+    }
     state.servicios = data.servicios || [];
 
     if (state.servicios.length > 0 && !state.selectedServicioId) {
@@ -149,28 +251,44 @@ async function loadPublicServices() {
     renderCategories();
     renderServicesCatalog();
     renderServiceSelect();
+    updateSelectedServiceIndicators();
     updateFinancialBreakdown();
     await loadAvailableSlots();
   } catch (err) {
-    document.getElementById('servicesCatalogList').innerHTML =
-      `<div class="alert-error">Error cargando servicios: ${escapeHtml(err.message)}</div>`;
+    if (catalogEl) {
+      catalogEl.innerHTML = `
+        <div class="alert-error">
+          No se pudieron cargar los servicios (${escapeHtml(err.message)}).
+          <div style="margin-top:0.55rem;">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="loadPublicServices()">🔄 Reintentar</button>
+          </div>
+        </div>
+      `;
+    }
   }
 }
 
 function renderCategories() {
   const container = document.getElementById('categoryFilters');
+  if (!container) return;
   const categorias = ['Todas', ...new Set(state.servicios.map((s) => s.categoria || 'General'))];
 
   container.innerHTML = categorias
     .map(
       (cat) => `
       <button type="button" class="chip ${state.selectedCategoria === cat ? 'active' : ''}"
-        onclick="selectCategory('${escapeHtml(cat)}')">
+        data-category="${escapeHtml(cat)}">
         ${escapeHtml(cat)}
       </button>
     `
     )
     .join('');
+
+  container.querySelectorAll('.chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      selectCategory(btn.getAttribute('data-category') || 'Todas');
+    });
+  });
 }
 
 function selectCategory(cat) {
@@ -179,15 +297,28 @@ function selectCategory(cat) {
   renderServicesCatalog();
 }
 
+function onServiceSearchInput(val) {
+  state.searchQuery = String(val || '');
+  renderServicesCatalog();
+}
+
 function renderServicesCatalog() {
   const container = document.getElementById('servicesCatalogList');
-  const filtered =
-    state.selectedCategoria === 'Todas'
-      ? state.servicios
-      : state.servicios.filter((s) => (s.categoria || 'General') === state.selectedCategoria);
+  if (!container) return;
+  const queryNorm = normalizeSearchText(state.searchQuery);
+
+  const filtered = state.servicios.filter((s) => {
+    const matchesCat =
+      state.selectedCategoria === 'Todas' ||
+      (s.categoria || 'General') === state.selectedCategoria;
+    if (!matchesCat) return false;
+    if (!queryNorm) return true;
+    const hay = normalizeSearchText(`${s.categoria || ''} ${s.nombre} ${s.descripcion}`);
+    return hay.includes(queryNorm);
+  });
 
   if (filtered.length === 0) {
-    container.innerHTML = `<div class="empty-state">No hay servicios activos en esta categoría.</div>`;
+    container.innerHTML = `<div class="empty-state">No encontramos servicios con ese filtro. Prueba otra categoría o palabra.</div>`;
     return;
   }
 
@@ -197,7 +328,7 @@ function renderServicesCatalog() {
       const retencion20 = srv.precio_cop - reembolso80;
       const isSelected = Number(srv.id) === Number(state.selectedServicioId);
       return `
-        <div class="service-item ${isSelected ? 'selected' : ''}" onclick="chooseService(${srv.id})">
+        <div class="service-item ${isSelected ? 'selected' : ''}" data-service-id="${srv.id}" onclick="chooseService(${srv.id}, { scrollToForm: true })">
           <span class="service-cat-tag">${escapeHtml(srv.categoria || 'General')}</span>
           <div class="service-top">
             <div class="service-name">${escapeHtml(srv.nombre)}</div>
@@ -207,7 +338,10 @@ function renderServicesCatalog() {
           <div class="service-meta">
             <span>⏱️ ${srv.duracion_minutos} min</span>
             <span>•</span>
-            <span>🔄 Reembolso 80% si cancelas: <strong>${formatCOP(reembolso80)}</strong> (Retención 20%: ${formatCOP(retencion20)})</span>
+            <span>🔄 Reembolso 80%: <strong>${formatCOP(reembolso80)}</strong> (Ret. 20%: ${formatCOP(retencion20)})</span>
+          </div>
+          <div class="service-cta-row">
+            <span class="service-cta-pill">${isSelected ? '✅ Seleccionado · Elegir hora' : 'Elegir y Agendar →'}</span>
           </div>
         </div>
       `;
@@ -217,6 +351,7 @@ function renderServicesCatalog() {
 
 function renderServiceSelect() {
   const select = document.getElementById('selectServicio');
+  if (!select) return;
   select.innerHTML = state.servicios
     .map(
       (srv) => `
@@ -228,17 +363,93 @@ function renderServiceSelect() {
     .join('');
 }
 
-async function chooseService(id) {
+function updateSelectedServiceIndicators() {
+  const srv = state.servicios.find((s) => Number(s.id) === Number(state.selectedServicioId));
+  const banner = document.getElementById('selectedServiceSummary');
+  if (banner && srv) {
+    banner.classList.remove('hidden');
+    banner.innerHTML = `
+      <div>
+        <div style="font-size:0.68rem; text-transform:uppercase; font-weight:800; color:var(--neutral-500);">Tratamiento listo para agendar</div>
+        <strong>${escapeHtml(srv.nombre)}</strong> · ⏱️ ${srv.duracion_minutos} min
+      </div>
+      <strong style="font-size:1rem; white-space:nowrap;">${formatCOP(srv.precio_cop)}</strong>
+    `;
+  }
+  updateMobileSelectedBar();
+}
+
+function updateMobileSelectedBar() {
+  const srv = state.servicios.find((s) => Number(s.id) === Number(state.selectedServicioId));
+  const nameEl = document.getElementById('msbServiceName');
+  if (nameEl && srv) {
+    nameEl.textContent = `${srv.nombre} · ${formatCOP(srv.precio_cop)}`;
+  }
+}
+
+function syncSelectedCardClassesInDom(selectedId) {
+  const cards = document.querySelectorAll('#servicesCatalogList .service-item');
+  cards.forEach((card) => {
+    const isSel = Number(card.getAttribute('data-service-id')) === Number(selectedId);
+    card.classList.toggle('selected', isSel);
+    const pill = card.querySelector('.service-cta-pill');
+    if (pill) {
+      pill.textContent = isSel ? '✅ Seleccionado · Elegir hora' : 'Elegir y Agendar →';
+    }
+  });
+}
+
+async function chooseService(id, options = {}) {
   state.selectedServicioId = Number(id);
-  document.getElementById('selectServicio').value = String(id);
-  renderServicesCatalog();
+  const selectEl = document.getElementById('selectServicio');
+  if (selectEl) selectEl.value = String(id);
+
+  // Actualizar solo clases en el DOM (SIN destruir ni re-animar las 21 tarjetas)
+  syncSelectedCardClassesInDom(state.selectedServicioId);
+  updateSelectedServiceIndicators();
   updateFinancialBreakdown();
-  await loadAvailableSlots();
+
+  const banner = document.getElementById('selectedServiceSummary');
+  if (banner) {
+    banner.classList.remove('pulse-highlight');
+    void banner.offsetWidth;
+    banner.classList.add('pulse-highlight');
+  }
+
+  // En móvil/tablet llevar directo al formulario de fecha y turno al tocar un servicio
+  if (options.scrollToForm && window.innerWidth <= 960) {
+    scrollToBookingForm();
+  }
+
+  // Recalcular horarios al instante desde caché (0 ms) o consultar si la fecha no está en caché
+  await loadAvailableSlots({ forceRefresh: false });
 }
 
 async function onServiceSelectChange() {
   const val = Number(document.getElementById('selectServicio').value);
-  await chooseService(val);
+  await chooseService(val, { scrollToForm: false });
+}
+
+function selectBookingPaymentMethod(method) {
+  const normalized = String(method || 'BOLD').toUpperCase();
+  state.selectedPaymentMethod = normalized;
+  const hidden = document.getElementById('selectPasarela');
+  if (hidden) hidden.value = normalized;
+
+  document.querySelectorAll('#paymentModeGrid .payment-mode-card').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.method === normalized);
+  });
+
+  const isCash = normalized === 'EFECTIVO';
+  document.getElementById('breakdownOnlineSection')?.classList.toggle('hidden', isCash);
+  document.getElementById('breakdownCashSection')?.classList.toggle('hidden', !isCash);
+
+  const submitBtn = document.getElementById('btnSubmitBooking');
+  if (submitBtn && !submitBtn.disabled) {
+    submitBtn.innerHTML = isCash
+      ? '<span>💵 Solicitar Reserva con Pago en Efectivo</span>'
+      : '<span>💳 Confirmar Turno e Ir Directo al Pago</span>';
+  }
 }
 
 function updateFinancialBreakdown() {
@@ -247,49 +458,131 @@ function updateFinancialBreakdown() {
   const reembolso80 = Math.round(precio * 0.8);
   const retencion20 = precio - reembolso80;
 
-  document.getElementById('lblTotal100').textContent = formatCOP(precio);
-  document.getElementById('lblRetencion20').textContent = formatCOP(retencion20);
-  document.getElementById('lblReembolso80').textContent = formatCOP(reembolso80);
+  const elTotal = document.getElementById('lblTotal100');
+  const elRet = document.getElementById('lblRetencion20');
+  const elReemb = document.getElementById('lblReembolso80');
+  const elCash = document.getElementById('lblCashTotal');
+
+  if (elTotal) elTotal.textContent = formatCOP(precio);
+  if (elRet) elRet.textContent = formatCOP(retencion20);
+  if (elReemb) elReemb.textContent = formatCOP(reembolso80);
+  if (elCash) elCash.textContent = formatCOP(precio);
 }
 
-async function loadAvailableSlots() {
-  const fecha = document.getElementById('inputFecha').value || state.selectedFecha;
+function computeSlotsLocally(fechaYmd, duracionMinutos, busyBlocks) {
+  const todayBogota = getTodayBogotaYmd();
+  if (fechaYmd < todayBogota) return [];
+  const safeDur = Math.max(15, Number(duracionMinutos) || 60);
+  const nowMs = Date.now();
+  const minStartMs = fechaYmd === todayBogota ? nowMs + 15 * 60 * 1000 : 0;
+
+  const intervals = (busyBlocks || [])
+    .map((b) => ({
+      start: new Date(b.fecha_hora_inicio).getTime(),
+      end: new Date(b.fecha_hora_fin).getTime(),
+    }))
+    .filter((b) => Number.isFinite(b.start) && Number.isFinite(b.end));
+
+  const slots = [];
+  for (let mins = 8 * 60; mins + safeDur <= 18 * 60; mins += 30) {
+    const hh = String(Math.floor(mins / 60)).padStart(2, '0');
+    const mm = String(mins % 60).padStart(2, '0');
+    const slotStartMs = new Date(`${fechaYmd}T${hh}:${mm}:00-05:00`).getTime();
+    if (!Number.isFinite(slotStartMs)) continue;
+    if (minStartMs && slotStartMs < minStartMs) continue;
+    const slotEndMs = slotStartMs + safeDur * 60 * 1000;
+    const clash = intervals.some((b) => slotStartMs < b.end && b.start < slotEndMs);
+    if (!clash) slots.push(`${hh}:${mm}`);
+  }
+  return slots;
+}
+
+function renderTimeSlots(horarios) {
+  const slotsContainer = document.getElementById('slotsContainer');
+  if (!slotsContainer) return;
+
+  if (!horarios || horarios.length === 0) {
+    slotsContainer.innerHTML = `<div class="empty-state">No hay turnos libres para esta fecha con esta duración. Prueba seleccionando otro día.</div>`;
+    return;
+  }
+
+  slotsContainer.innerHTML = horarios
+    .map(
+      (hhmm) => `
+      <button type="button" class="slot-btn ${state.selectedHora === hhmm ? 'selected' : ''}"
+        onclick="selectTimeSlot('${escapeHtml(hhmm)}')">
+        ${escapeHtml(hhmm)}
+      </button>
+    `
+    )
+    .join('');
+}
+
+async function loadAvailableSlots(options = {}) {
+  const forceRefresh = Boolean(options.forceRefresh);
+  const fecha = document.getElementById('inputFecha')?.value || state.selectedFecha;
   state.selectedFecha = fecha;
   state.selectedHora = '';
-  document.getElementById('inputHoraSeleccionada').value = '';
+  const hiddenHora = document.getElementById('inputHoraSeleccionada');
+  if (hiddenHora) hiddenHora.value = '';
 
   const slotsContainer = document.getElementById('slotsContainer');
+  if (!slotsContainer) return;
+
   if (!fecha || !state.selectedServicioId) {
     slotsContainer.innerHTML = `<div class="empty-state">Selecciona un servicio y una fecha.</div>`;
     return;
   }
 
-  slotsContainer.innerHTML = `<div class="loading-box">Consultando agenda disponible en D1...</div>`;
+  const srv = state.servicios.find((s) => Number(s.id) === Number(state.selectedServicioId));
+  const duracionMin = srv?.duracion_minutos || 60;
+
+  // Caché instantánea (0 ms) al cambiar de servicio en la misma fecha
+  const cached = state.availabilityCache.get(fecha);
+  if (!forceRefresh && cached && Date.now() - cached.fetchedAt < AVAILABILITY_CACHE_TTL_MS) {
+    const localSlots = computeSlotsLocally(fecha, duracionMin, cached.busyBlocks);
+    renderTimeSlots(localSlots);
+    return;
+  }
+
+  // Cancelar cualquier consulta anterior en vuelo para evitar cuelgues o respuestas cruzadas
+  if (state.slotsAbortController) {
+    state.slotsAbortController.abort();
+  }
+  const controller = new AbortController();
+  state.slotsAbortController = controller;
+
+  slotsContainer.innerHTML = `<div class="loading-box">Consultando horarios disponibles...</div>`;
 
   try {
-    const res = await fetch(
-      `${API_BASE}/api/disponibilidad?fecha=${encodeURIComponent(fecha)}&servicio_id=${encodeURIComponent(state.selectedServicioId)}`
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/disponibilidad?fecha=${encodeURIComponent(fecha)}&servicio_id=${encodeURIComponent(state.selectedServicioId)}`,
+      { signal: controller.signal },
+      8500
     );
-    const data = await res.json();
-    const horarios = data.horarios_disponibles || [];
 
-    if (horarios.length === 0) {
-      slotsContainer.innerHTML = `<div class="empty-state">No hay bloques disponibles para esta fecha. Prueba con otro día.</div>`;
-      return;
+    if (controller.signal.aborted) return;
+
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || `Error consultando agenda (HTTP ${res.status})`);
     }
 
-    slotsContainer.innerHTML = horarios
-      .map(
-        (hhmm) => `
-        <button type="button" class="slot-btn ${state.selectedHora === hhmm ? 'selected' : ''}"
-          onclick="selectTimeSlot('${escapeHtml(hhmm)}')">
-          ${escapeHtml(hhmm)}
-        </button>
-      `
-      )
-      .join('');
+    state.availabilityCache.set(fecha, {
+      fetchedAt: Date.now(),
+      busyBlocks: Array.isArray(data.bloques_ocupados) ? data.bloques_ocupados : [],
+    });
+
+    renderTimeSlots(data.horarios_disponibles || []);
   } catch (err) {
-    slotsContainer.innerHTML = `<div class="alert-error">Error consultando disponibilidad: ${escapeHtml(err.message)}</div>`;
+    if (err && err.name === 'AbortError') return;
+    slotsContainer.innerHTML = `
+      <div class="alert-error" style="grid-column: 1 / -1;">
+        No pudimos consultar los horarios (${escapeHtml(err.message)}).
+        <div style="margin-top:0.5rem;">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="loadAvailableSlots({ forceRefresh: true })">🔄 Reintentar</button>
+        </div>
+      </div>
+    `;
   }
 }
 
@@ -316,81 +609,108 @@ async function handleBookingSubmit(event) {
   const nombre = document.getElementById('inputNombre').value.trim();
   const telefono = document.getElementById('inputTelefono').value.trim();
   const fecha = document.getElementById('inputFecha').value;
-  const pasarela = (document.getElementById('selectPasarela')?.value || 'BOLD').toUpperCase();
+  const metodoPago = (document.getElementById('selectPasarela')?.value || state.selectedPaymentMethod || 'BOLD').toUpperCase();
+  const isCash = metodoPago === 'EFECTIVO';
   const fechaHoraInicio = `${fecha}T${state.selectedHora}:00-05:00`;
 
   submitBtn.disabled = true;
-  submitBtn.textContent = 'Verificando disponibilidad y generando pago...';
+  submitBtn.textContent = isCash
+    ? 'Enviando solicitud de efectivo a nuestra especialista...'
+    : 'Conectando con la pasarela de pago...';
   resultBox.classList.add('hidden');
 
   try {
-    const res = await fetch(`${API_BASE}/api/reservas`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        cliente_nombre: nombre,
-        cliente_telefono: telefono,
-        servicio_id: Number(state.selectedServicioId),
-        fecha_hora_inicio: fechaHoraInicio,
-        metodo_pago: pasarela,
-      }),
-    });
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/reservas`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cliente_nombre: nombre,
+          cliente_telefono: telefono,
+          servicio_id: Number(state.selectedServicioId),
+          fecha_hora_inicio: fechaHoraInicio,
+          metodo_pago: metodoPago,
+        }),
+      },
+      12000
+    );
 
-    const data = await res.json();
     if (!res.ok || !data.ok) {
       throw new Error(data.error || 'No se pudo crear la reserva.');
     }
 
+    // Invalidar caché del día para futuras consultas
+    state.availabilityCache.delete(fecha);
+
     const cita = data.cita;
     const manageUrl = data.cita_manage_url;
     const token = data.cita_access_token;
-    const gatewayLabel = data.gateway === 'WOMPI' ? 'Wompi' : 'Bold';
     const stepPago = document.getElementById('stepPillPago');
     if (stepPago) stepPago.classList.add('active');
-
-    resultBox.classList.remove('hidden');
-    resultBox.innerHTML = `
-      <h3 style="margin-bottom:0.4rem">✅ ¡Ticket de Reserva Creado Automáticamente!</h3>
-      <p style="margin-bottom:0.65rem">Tu turno ha sido bloqueado por <strong>20 minutos</strong> y enviamos tu enlace a WhatsApp. Te estamos redirigiendo automáticamente a <strong>${escapeHtml(gatewayLabel)}</strong> para completar el pago...</p>
-      <div style="margin-bottom:0.75rem; font-size:0.83rem;">
-        <div>• <strong>Servicio:</strong> ${escapeHtml(cita.servicio_nombre)}</div>
-        <div>• <strong>Fecha/Hora:</strong> ${escapeHtml(formatDateTimeLocal(cita.fecha_hora_inicio))}</div>
-        <div>• <strong>Referencia ${escapeHtml(gatewayLabel)}:</strong> <code>${escapeHtml(cita.wompi_reference)}</code></div>
-        <div>• <strong>Total a pagar (100%):</strong> ${formatCOP(cita.monto_total)}</div>
-        <div>• <strong>Reembolso 80% si cancelas:</strong> ${formatCOP(cita.monto_reembolso_80)} (Retención 20%: ${formatCOP(cita.monto_retencion_20)})</div>
-      </div>
-      <div style="display:flex; gap:0.6rem; flex-wrap:wrap;">
-        <a href="${escapeHtml(data.payment_link)}" class="btn btn-primary btn-animated">
-          💳 Ir a Pagar en ${escapeHtml(gatewayLabel)} (${formatCOP(cita.monto_total)})
-        </a>
-        <button type="button" class="btn btn-secondary" onclick="openPrivateCitaView('${escapeHtml(cita.id)}', '${escapeHtml(token)}')">
-          🎟️ Ver Mi Ticket Privado
-        </button>
-      </div>
-      <p style="margin-top:0.65rem; font-size:0.77rem; color:#383e4c;">
-        🔒 Tu enlace privado de gestión: <a href="${escapeHtml(manageUrl)}">${escapeHtml(manageUrl)}</a>
-      </p>
-    `;
 
     try {
       localStorage.setItem('superlook_last_ticket_url', manageUrl);
     } catch {}
 
-    resultBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    await loadAvailableSlots();
+    // FLUJO 1: SOLICITUD DE PAGO EN EFECTIVO (ESPERA APROBACIÓN DE MAMÁ)
+    if (data.requiere_aprobacion || data.gateway === 'EFECTIVO') {
+      resultBox.classList.remove('hidden');
+      resultBox.innerHTML = `
+        <h3 style="margin-bottom:0.4rem">💵 ¡Solicitud de Pago en Efectivo Enviada! (${escapeHtml(data.codigo_solicitud || cita.wompi_reference)})</h3>
+        <p style="margin-bottom:0.65rem">${escapeHtml(data.mensaje || 'Tu solicitud fue enviada a nuestra especialista. Apenas la acepte te confirmaremos por WhatsApp.')}</p>
+        <div style="margin-bottom:0.75rem; font-size:0.83rem;">
+          <div>• <strong>Servicio:</strong> ${escapeHtml(cita.servicio_nombre)}</div>
+          <div>• <strong>Fecha/Hora:</strong> ${escapeHtml(formatDateTimeLocal(cita.fecha_hora_inicio))}</div>
+          <div>• <strong>Valor a pagar en efectivo:</strong> ${formatCOP(cita.monto_total)}</div>
+          <div>• <strong>Estado:</strong> <span class="status-badge status-PENDIENTE_APROBACION">⏳ Pendiente de aprobación</span></div>
+        </div>
+        <div style="display:flex; gap:0.6rem; flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary btn-sm" onclick="openPrivateCitaView('${escapeHtml(cita.id)}', '${escapeHtml(token)}')">
+            🎟️ Ver Estado de Mi Solicitud
+          </button>
+        </div>
+      `;
+      resultBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      loadAvailableSlots({ forceRefresh: true }).catch(() => {});
+      return;
+    }
 
-    // Emitir y redirigir automáticamente al link de pago oficial de Bold / Wompi
-    if (data.payment_link && data.payment_link.startsWith('https://')) {
+    // FLUJO 2: PAGO EN LÍNEA DIRECTO DESDE LA WEB (REDIRECCIÓN INMEDIATA SIN ESPERAR NADA)
+    const gatewayLabel = data.gateway === 'WOMPI' ? 'Wompi' : 'Bold';
+    const hasPaymentLink = Boolean(data.payment_link && data.payment_link.startsWith('https://'));
+
+    resultBox.classList.remove('hidden');
+    resultBox.innerHTML = `
+      <h3 style="margin-bottom:0.4rem">🚀 Redirigiendo directo a ${escapeHtml(gatewayLabel)}...</h3>
+      <p style="margin-bottom:0.65rem">Tu turno ha sido bloqueado por <strong>20 minutos</strong>. Si no abre automáticamente en 1 segundo, toca el botón de abajo:</p>
+      <div style="margin-bottom:0.75rem; font-size:0.83rem;">
+        <div>• <strong>Servicio:</strong> ${escapeHtml(cita.servicio_nombre)}</div>
+        <div>• <strong>Fecha/Hora:</strong> ${escapeHtml(formatDateTimeLocal(cita.fecha_hora_inicio))}</div>
+        <div>• <strong>Total a pagar (100%):</strong> ${formatCOP(cita.monto_total)}</div>
+      </div>
+      <div style="display:flex; gap:0.6rem; flex-wrap:wrap;">
+        <a href="${escapeHtml(data.payment_link)}" class="btn btn-primary btn-animated">
+          💳 Pagar Ahora en ${escapeHtml(gatewayLabel)} (${formatCOP(cita.monto_total)})
+        </a>
+        <button type="button" class="btn btn-secondary" onclick="openPrivateCitaView('${escapeHtml(cita.id)}', '${escapeHtml(token)}')">
+          🎟️ Ver Mi Ticket
+        </button>
+      </div>
+    `;
+    resultBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+    if (hasPaymentLink) {
       setTimeout(() => {
-        window.location.href = data.payment_link;
-      }, 1200);
+        window.location.assign(data.payment_link);
+      }, 150);
     }
   } catch (err) {
     resultBox.classList.remove('hidden');
     resultBox.innerHTML = `<div class="alert-error">${escapeHtml(err.message)}</div>`;
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = '✨ Confirmar Turno y Ir al Pago';
+    selectBookingPaymentMethod(state.selectedPaymentMethod);
   }
 }
 
@@ -426,39 +746,59 @@ async function fetchAndRenderPrivateCita(citaId, token) {
     }
 
     const c = data.cita;
-    const canCancel = c.estado === 'CONFIRMADA' || c.estado === 'PENDIENTE_PAGO';
+    const isPendingCash = c.estado === 'PENDIENTE_APROBACION' || Boolean(c.es_solicitud_efectivo);
+    const canCancel =
+      c.estado === 'CONFIRMADA' || c.estado === 'PENDIENTE_PAGO' || isPendingCash;
+    const isPaidConfirmed =
+      c.estado === 'CONFIRMADA' &&
+      !String(c.wompi_transaction_id || '').startsWith('EFECTIVO_APROBADO') &&
+      String(c.wompi_transaction_id || '') !== 'NOTION-MANUAL';
+
+    const statusDisplay = isPendingCash ? '⏳ POR APROBAR (EFECTIVO)' : c.estado;
 
     container.innerHTML = `
       <div class="cita-card">
         <div class="admin-item-header">
           <div>
-            <strong>Reserva #${escapeHtml(c.id.slice(0, 8).toUpperCase())}</strong>
+            <strong>Reserva #${escapeHtml(c.wompi_reference || c.id.slice(0, 8).toUpperCase())}</strong>
             <div style="font-size:0.78rem; color:#687082;">ID completo: <code>${escapeHtml(c.id)}</code></div>
           </div>
-          <span class="status-badge status-${escapeHtml(c.estado)}">${escapeHtml(c.estado)}</span>
+          <span class="status-badge status-${escapeHtml(isPendingCash ? 'PENDIENTE_APROBACION' : c.estado)}">${escapeHtml(statusDisplay)}</span>
         </div>
 
         <div style="margin: 0.75rem 0; font-size:0.88rem; display:grid; gap:0.35rem;">
           <div>👤 <strong>Clienta:</strong> ${escapeHtml(c.cliente_nombre)} (${escapeHtml(c.cliente_telefono)})</div>
           <div>💇‍♀️ <strong>Servicio:</strong> ${escapeHtml(c.servicio_nombre || 'Servicio')}</div>
           <div>🗓️ <strong>Fecha y Hora:</strong> ${escapeHtml(formatDateTimeLocal(c.fecha_hora_inicio))}</div>
-          <div>🧾 <strong>Referencia Wompi:</strong> <code>${escapeHtml(c.wompi_reference || 'N/A')}</code></div>
+          <div>💳 <strong>Medio de Pago:</strong> ${escapeHtml(c.metodo_pago || 'ONLINE')} · Ref: <code>${escapeHtml(c.wompi_reference || 'N/A')}</code></div>
         </div>
 
-        <div class="financial-breakdown">
-          <div class="breakdown-row">
-            <span>Valor total del servicio (100%):</span>
-            <strong>${formatCOP(c.monto_total)}</strong>
-          </div>
-          <div class="breakdown-row">
-            <span>Retención administrativa del 20% por cancelación:</span>
-            <strong>${formatCOP(c.monto_retencion_20)}</strong>
-          </div>
-          <div class="breakdown-row highlight-refund">
-            <span>Monto exacto de reembolso del 80% por cancelación:</span>
-            <strong>${formatCOP(c.monto_reembolso_80)}</strong>
-          </div>
-        </div>
+        ${
+          isPendingCash
+            ? `<div class="financial-breakdown">
+                 <div class="breakdown-row">
+                   <span>Valor a pagar en efectivo en tu cita:</span>
+                   <strong>${formatCOP(c.monto_total)}</strong>
+                 </div>
+                 <div class="policy-micro-note">
+                   ⏳ Tu solicitud de pago en efectivo está siendo revisada por nuestra especialista. Apenas la apruebe o responda te llegará confirmación por WhatsApp.
+                 </div>
+               </div>`
+            : `<div class="financial-breakdown">
+                 <div class="breakdown-row">
+                   <span>Valor total del servicio (100%):</span>
+                   <strong>${formatCOP(c.monto_total)}</strong>
+                 </div>
+                 <div class="breakdown-row">
+                   <span>Retención administrativa del 20% por cancelación:</span>
+                   <strong>${formatCOP(c.monto_retencion_20)}</strong>
+                 </div>
+                 <div class="breakdown-row highlight-refund">
+                   <span>Monto exacto de reembolso del 80% por cancelación:</span>
+                   <strong>${formatCOP(c.monto_reembolso_80)}</strong>
+                 </div>
+               </div>`
+        }
 
         <p style="font-size:0.79rem; color:#687082; margin-bottom:0.85rem;">
           📌 ${escapeHtml(data.politica_cancelacion)}
@@ -466,8 +806,12 @@ async function fetchAndRenderPrivateCita(citaId, token) {
 
         ${
           canCancel
-            ? `<button type="button" class="btn btn-danger btn-block" onclick="handleClientCancelCita('${escapeHtml(c.id)}', '${escapeHtml(token)}', ${c.monto_reembolso_80}, ${c.monto_retencion_20})">
-                 ⚠️ Cancelar Mi Reserva (Solicitar Reembolso del 80%: ${formatCOP(c.monto_reembolso_80)})
+            ? `<button type="button" class="btn btn-danger btn-block" onclick="handleClientCancelCita('${escapeHtml(c.id)}', '${escapeHtml(token)}', ${c.monto_reembolso_80}, ${c.monto_retencion_20}, ${isPaidConfirmed ? 'true' : 'false'})">
+                 ${
+                   isPaidConfirmed
+                     ? `⚠️ Cancelar Mi Reserva (Solicitar Reembolso del 80%: ${formatCOP(c.monto_reembolso_80)})`
+                     : `⚠️ Cancelar Mi Solicitud / Reserva`
+                 }
                </button>`
             : `<div class="empty-state">Esta reserva ya se encuentra en estado <strong>${escapeHtml(c.estado)}</strong>.</div>`
         }
@@ -478,14 +822,15 @@ async function fetchAndRenderPrivateCita(citaId, token) {
   }
 }
 
-async function handleClientCancelCita(citaId, token, reembolso80, retencion20) {
-  const confirmed = confirm(
-    `¿Confirmas la cancelación de tu cita en Spa Superlook?\n\n` +
+async function handleClientCancelCita(citaId, token, reembolso80, retencion20, isPaidConfirmed = true) {
+  const promptText = isPaidConfirmed
+    ? `¿Confirmas la cancelación de tu cita en Spa Superlook?\n\n` +
       `De acuerdo con nuestra política obligatoria:\n` +
       `• Se retiene el 20% (${formatCOP(retencion20)}) por gastos administrativos y reserva de agenda.\n` +
       `• Se registrará tu reembolso del 80% por valor de ${formatCOP(reembolso80)} y se notificará de inmediato a la administración.`
-  );
-  if (!confirmed) return;
+    : `¿Confirmas que deseas cancelar esta solicitud/reserva? El horario quedará liberado de inmediato.`;
+
+  if (!confirm(promptText)) return;
 
   try {
     const res = await fetch(
@@ -502,7 +847,9 @@ async function handleClientCancelCita(citaId, token, reembolso80, retencion20) {
     }
 
     alert(
-      `Cita cancelada correctamente.\nEstado: ${data.nuevo_estado}\nMonto a reembolsar (80%): ${formatCOP(data.monto_reembolso_80)}`
+      data.requiere_reembolso
+        ? `Cita cancelada correctamente.\nEstado: ${data.nuevo_estado}\nMonto a reembolsar (80%): ${formatCOP(data.monto_reembolso_80)}`
+        : `Solicitud/reserva cancelada correctamente. El horario quedó libre.`
     );
     await fetchAndRenderPrivateCita(citaId, token);
   } catch (err) {
@@ -628,13 +975,312 @@ async function loadAdminData() {
 
     renderAdminKpis();
     renderAdminPaymentBreakdown();
+    renderAdminCashRequests();
     populateManualServiceDropdown();
     renderAdminTurnosPorJornada();
     renderAdminCitas();
     renderAdminServices();
-    await Promise.all([loadPublicServices(), loadAdminChats(), loadAdminQuotes()]);
+
+    const secondaryTasks = [loadAdminNotionStatus(), loadAdminChats(), loadAdminQuotes()];
+    if (!isAdminStandalonePage()) {
+      secondaryTasks.push(loadPublicServices());
+    }
+    await Promise.all(secondaryTasks);
   } catch (err) {
     console.error('Error cargando datos admin:', err);
+  }
+}
+
+function updateNotionButtonState() {
+  const btn = document.getElementById('btnSyncNotion');
+  if (btn) {
+    btn.title = state.notionConfigured
+      ? 'Notion conectado: sincroniza citas manuales de Mamá y agenda Superlook'
+      : 'Conecta tu cuenta de Notion en la pestaña Notion del panel';
+  }
+}
+
+async function loadAdminNotionStatus() {
+  if (!state.adminToken) return;
+  const badge = document.getElementById('notionConnectionBadge');
+  const summaryEl = document.getElementById('notionStatusSummary');
+  const dotEl = document.getElementById('adminNotionStatusDot');
+  const disconnectBtn = document.getElementById('btnDisconnectNotion');
+
+  try {
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/admin/notion/status`,
+      { headers: { Authorization: `Bearer ${state.adminToken}` } },
+      7000
+    );
+    if (!res.ok || !data.ok) return;
+
+    state.notionConfigured = Boolean(data.connected);
+    updateNotionButtonState();
+
+    if (badge) {
+      badge.className = `status-badge ${data.connected ? 'status-CONFIRMADA' : 'status-PENDIENTE_PAGO'}`;
+      badge.textContent = data.connected ? '✅ Conectado' : '⚠️ Sin conectar';
+    }
+    if (dotEl) {
+      dotEl.textContent = data.connected ? '✅' : '⚠️';
+    }
+    if (disconnectBtn) {
+      disconnectBtn.classList.toggle('hidden', data.source !== 'db');
+    }
+    if (summaryEl) {
+      if (data.connected) {
+        const lastSyncStr = data.last_pull_at
+          ? formatDateTimeLocal(new Date(data.last_pull_at).toISOString())
+          : 'Aún sin sincronización manual';
+        summaryEl.innerHTML = `
+          <div>✅ <strong>Agenda conectada a Notion</strong> (ID: <code>${escapeHtml(data.database_id_masked || 'Configurado')}</code> · Origen: ${data.source === 'db' ? 'Panel Mamá' : 'Vercel Env'})</div>
+          <div style="font-size:0.78rem; color:var(--neutral-500); margin-top:0.2rem;">
+            Citas enlazadas: <strong>${Number(data.synced_count || 0)}</strong> · Última sincronización: <strong>${escapeHtml(lastSyncStr)}</strong>
+          </div>
+        `;
+      } else {
+        summaryEl.innerHTML = `
+          <div>⚠️ <strong>Aún no has conectado la cuenta de Notion de Mamá.</strong></div>
+          <div style="font-size:0.79rem; color:var(--neutral-500); margin-top:0.2rem;">
+            Pega abajo el Token de Integración y el enlace de tu base de datos <code>Agenda Spa Superlook</code> para activarla al instante (sin tocar Vercel).
+          </div>
+        `;
+      }
+    }
+  } catch (err) {
+    console.error('Error consultando estado de Notion:', err);
+  }
+}
+
+async function handleAdminNotionConnect(event) {
+  event.preventDefault();
+  if (!state.adminToken) return;
+  const tokenInput = document.getElementById('inputNotionToken');
+  const dbInput = document.getElementById('inputNotionDatabase');
+  const btn = document.getElementById('btnConnectNotion');
+
+  const token = (tokenInput?.value || '').trim();
+  const database_input = (dbInput?.value || '').trim();
+
+  if (!token && !state.notionConfigured) {
+    alert('Ingresa el Token de Integración de Notion (empieza por ntn_ o secret_).');
+    tokenInput?.focus();
+    return;
+  }
+  if (!database_input && !state.notionConfigured) {
+    alert('Pega el enlace completo o ID de tu base de datos de Notion.');
+    dbInput?.focus();
+    return;
+  }
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ Conectando, creando columnas y sincronizando...';
+  }
+
+  try {
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/admin/notion/connect`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${state.adminToken}`,
+        },
+        body: JSON.stringify({ token, database_input }),
+      },
+      18000
+    );
+
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'No se pudo conectar con Notion.');
+    }
+
+    if (tokenInput) tokenInput.value = '';
+    if (dbInput) dbInput.value = '';
+    state.notionConfigured = true;
+    const s = data.summary || {};
+    alert(
+      `✅ ¡Notion conectado con éxito (${data.database_title || 'Agenda Spa Superlook'})!\n\n` +
+        `• Columnas para Notion Calendar verificadas automáticamente\n` +
+        `• Citas enviadas a Notion: ${s.pushed || 0}\n` +
+        `• Citas manuales traídas desde Notion: ${s.pulledCreated || 0}`
+    );
+    await loadAdminData();
+  } catch (err) {
+    alert(`Error conectando Notion: ${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '🔗 Conectar, Crear Columnas y Sincronizar Notion';
+    }
+  }
+}
+
+async function handleAdminNotionDisconnect() {
+  if (!state.adminToken) return;
+  if (!confirm('¿Deseas desconectar la cuenta de Notion guardada en el Panel de Mamá?')) return;
+  try {
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/admin/notion/connect`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${state.adminToken}` },
+      },
+      8000
+    );
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'No se pudo desconectar Notion.');
+    }
+    alert('Notion desconectado correctamente.');
+    await loadAdminNotionStatus();
+  } catch (err) {
+    alert(`Error: ${err.message}`);
+  }
+}
+
+async function handleAdminNotionSync() {
+  if (!state.adminToken) return;
+  if (!state.notionConfigured) {
+    switchAdminSection('notion');
+    document.getElementById('adminSecNotion')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    document.getElementById('inputNotionToken')?.focus();
+    alert('Primero pega tu Token y enlace de la base de datos de Notion aquí abajo para conectarla.');
+    return;
+  }
+
+  const btn = document.getElementById('btnSyncNotion');
+  const btnCard = document.getElementById('btnSyncNotionCard');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ Sincronizando...';
+  }
+  if (btnCard) {
+    btnCard.disabled = true;
+    btnCard.textContent = '⏳ Sincronizando...';
+  }
+
+  try {
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/admin/notion/sync`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${state.adminToken}` },
+      },
+      18000
+    );
+
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'No se pudo sincronizar con Notion.');
+    }
+    const s = data.summary || {};
+    state.notionConfigured = true;
+    alert(
+      `✅ Sincronización con Notion completada:\n` +
+        `• Citas enviadas/actualizadas en Notion: ${s.pushed || 0}\n` +
+        `• Citas manuales traídas desde Notion: ${s.pulledCreated || 0}\n` +
+        `• Cambios/reagendamientos sincronizados: ${s.pulledUpdated || 0}\n` +
+        `• Efectivo aprobado desde Notion: ${s.pulledApprovedCash || 0}`
+    );
+    await loadAdminData();
+  } catch (err) {
+    alert(`Notion: ${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '🗓️ Sincronizar Notion';
+    }
+    if (btnCard) {
+      btnCard.disabled = false;
+      btnCard.textContent = '🔄 Sincronizar Agenda Ahora';
+    }
+  }
+}
+
+function renderAdminCashRequests() {
+  const container = document.getElementById('adminCashRequestsContainer');
+  const badge = document.getElementById('adminCashPendingBadge');
+  if (!container) return;
+
+  const pendingCash = state.adminCitas.filter(
+    (c) => c.estado === 'PENDIENTE_APROBACION' || Boolean(c.es_solicitud_efectivo)
+  );
+  if (badge) {
+    badge.textContent = pendingCash.length > 0 ? `(${pendingCash.length})` : '';
+  }
+
+  if (pendingCash.length === 0) {
+    container.innerHTML = `<div class="empty-state">No hay solicitudes de pago en efectivo pendientes por aprobar.</div>`;
+    return;
+  }
+
+  container.innerHTML = pendingCash
+    .map((c) => {
+      const code = escapeHtml(c.wompi_reference || c.id.slice(0, 8).toUpperCase());
+      const waPhone = String(c.cliente_telefono || '').replace(/\D/g, '');
+      const waLink =
+        waPhone && waPhone !== '0000000000'
+          ? `https://wa.me/${waPhone.startsWith('57') ? waPhone : '57' + waPhone}`
+          : '';
+      return `
+        <div class="admin-item">
+          <div class="admin-item-header">
+            <div>
+              <strong>${code} · ${escapeHtml(c.cliente_nombre)}</strong>
+              ${waLink ? ` <a href="${escapeHtml(waLink)}" target="_blank" rel="noopener" style="color:#157347;font-weight:700;text-decoration:none;">(📲 ${escapeHtml(c.cliente_telefono)})</a>` : ''}
+            </div>
+            <span class="status-badge status-PENDIENTE_APROBACION">⏳ POR APROBAR (EFECTIVO)</span>
+          </div>
+          <div>💇‍♀️ <strong>${escapeHtml(c.servicio_nombre || 'Servicio')}</strong> · 🗓️ ${escapeHtml(formatDateTimeLocal(c.fecha_hora_inicio))}</div>
+          <div style="margin-top:0.2rem;">💵 Valor a cobrar en efectivo: <strong>${formatCOP(c.monto_total)}</strong></div>
+          <div class="admin-item-actions">
+            <button type="button" class="btn btn-success btn-sm" onclick="handleAdminCashDecision('${escapeHtml(c.id)}', 'APROBAR')">✅ Aceptar Pago en Efectivo</button>
+            <button type="button" class="btn btn-danger-outline btn-sm" onclick="handleAdminCashDecision('${escapeHtml(c.id)}', 'RECHAZAR')">❌ Rechazar y Liberar Turno</button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+async function handleAdminCashDecision(citaId, decision) {
+  let motivo = '';
+  if (decision === 'RECHAZAR') {
+    const input = prompt('¿Motivo opcional para avisar a la clienta? (Déjalo vacío para mensaje estándar):', '');
+    if (input === null) return;
+    motivo = input.trim();
+  } else {
+    if (!confirm('¿Aceptar esta reserva con pago en efectivo? Se confirmará el turno, se avisará a la clienta por WhatsApp y se actualizará Notion.')) {
+      return;
+    }
+  }
+
+  const endpoint =
+    decision === 'APROBAR'
+      ? `${API_BASE}/api/citas/${encodeURIComponent(citaId)}/aprobar-efectivo`
+      : `${API_BASE}/api/citas/${encodeURIComponent(citaId)}/rechazar-efectivo`;
+
+  try {
+    const { res, data } = await fetchJsonSafe(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${state.adminToken}`,
+      },
+      body: JSON.stringify(decision === 'RECHAZAR' ? { motivo } : {}),
+    });
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'No se pudo procesar la solicitud.');
+    }
+    alert(
+      decision === 'APROBAR'
+        ? '✅ Solicitud en efectivo aceptada. Ya avisamos a la clienta y actualizamos Notion.'
+        : '❌ Solicitud rechazada y horario liberado.'
+    );
+    await loadAdminData();
+  } catch (err) {
+    alert(`Error: ${err.message}`);
   }
 }
 
@@ -1140,6 +1786,8 @@ function switchAdminSection(section) {
   });
 
   const map = {
+    notion: document.getElementById('adminSecNotion'),
+    efectivo: document.getElementById('adminSecEfectivo'),
     cotizaciones: document.getElementById('adminSecCotizaciones'),
     caja: document.getElementById('adminSecCaja'),
     turnos: document.getElementById('adminSecTurnos'),
@@ -1167,6 +1815,9 @@ function switchAdminSection(section) {
 
 function renderAdminKpis() {
   const confirmadas = state.adminCitas.filter((c) => c.estado === 'CONFIRMADA');
+  const pendientesEfectivo = state.adminCitas.filter(
+    (c) => c.estado === 'PENDIENTE_APROBACION' || Boolean(c.es_solicitud_efectivo)
+  );
   const pendientesReembolso = state.adminCitas.filter(
     (c) => c.estado === 'REEMBOLSO_MANUAL_PENDIENTE'
   );
@@ -1186,7 +1837,12 @@ function renderAdminKpis() {
     <div class="kpi-card">
       <div class="kpi-label">Citas Confirmadas</div>
       <div class="kpi-value">${confirmadas.length}</div>
-      <div style="font-size:0.78rem; color:#16794b;">Pagadas 100%: ${formatCOP(ingresosConfirmados)}</div>
+      <div style="font-size:0.78rem; color:#16794b;">Total agenda: ${formatCOP(ingresosConfirmados)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Efectivo por Aprobar</div>
+      <div class="kpi-value" style="color:#92400e;">${pendientesEfectivo.length}</div>
+      <div style="font-size:0.78rem; color:#92400e;">Esperando decisión de Mamá</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Reembolsos 80% Pendientes</div>
@@ -1196,12 +1852,7 @@ function renderAdminKpis() {
     <div class="kpi-card">
       <div class="kpi-label">Retención 20% por Cancelaciones</div>
       <div class="kpi-value">${formatCOP(retenciones20Ganadas)}</div>
-      <div style="font-size:0.78rem; color:#687082;">Gastos admin. y reserva de agenda</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Servicios en Catálogo</div>
-      <div class="kpi-value">${state.adminServicios.filter((s) => s.activo === 1).length}</div>
-      <div style="font-size:0.78rem; color:#687082;">Total registrados: ${state.adminServicios.length}</div>
+      <div style="font-size:0.78rem; color:#687082;">Servicios activos: ${state.adminServicios.filter((s) => s.activo === 1).length}</div>
     </div>
   `;
 }
@@ -1330,8 +1981,9 @@ function renderAdminCitas() {
       const reembolso80 = c.monto_reembolso_80 || Math.round(c.monto_total * 0.8);
       const retencion20 = c.monto_total - reembolso80;
       const payInfo = classifyPaymentMethod(c.metodo_pago);
+      const isPendingCash = c.estado === 'PENDIENTE_APROBACION' || Boolean(c.es_solicitud_efectivo);
       const canCancel = c.estado === 'CONFIRMADA' || c.estado === 'PENDIENTE_PAGO';
-      const canConfirmManual = c.estado === 'PENDIENTE_PAGO';
+      const canConfirmManual = c.estado === 'PENDIENTE_PAGO' && !isPendingCash;
       const canMarkRefunded = c.estado === 'REEMBOLSO_MANUAL_PENDIENTE';
 
       return `
@@ -1340,13 +1992,19 @@ function renderAdminCitas() {
             <strong>${escapeHtml(c.cliente_nombre)} (${escapeHtml(c.cliente_telefono)})</strong>
             <div style="display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;">
               <span class="method-badge ${payInfo.cls}">${payInfo.label}</span>
-              <span class="status-badge status-${escapeHtml(c.estado)}">${escapeHtml(c.estado)}</span>
+              <span class="status-badge status-${escapeHtml(isPendingCash ? 'PENDIENTE_APROBACION' : c.estado)}">${escapeHtml(isPendingCash ? 'POR APROBAR' : c.estado)}</span>
             </div>
           </div>
           <div>💇‍♀️ <strong>${escapeHtml(c.servicio_nombre || 'Servicio')}</strong> · 🗓️ ${escapeHtml(formatDateTimeLocal(c.fecha_hora_inicio))}</div>
           <div>💳 Total (100%): <strong>${formatCOP(c.monto_total)}</strong> | Retención (20%): <strong>${formatCOP(retencion20)}</strong> | Reembolso (80%): <strong style="color:#185170;">${formatCOP(reembolso80)}</strong></div>
           <div style="font-size:0.76rem; color:#687082;">Ref: <code>${escapeHtml(c.wompi_reference || 'N/A')}</code> · Nota/Tx: <code>${escapeHtml(c.wompi_transaction_id || 'Pendiente')}</code></div>
           <div class="admin-item-actions">
+            ${
+              isPendingCash
+                ? `<button type="button" class="btn btn-success btn-sm" onclick="handleAdminCashDecision('${escapeHtml(c.id)}', 'APROBAR')">✅ Aceptar Efectivo</button>
+                   <button type="button" class="btn btn-danger-outline btn-sm" onclick="handleAdminCashDecision('${escapeHtml(c.id)}', 'RECHAZAR')">❌ Rechazar</button>`
+                : ''
+            }
             ${
               canConfirmManual
                 ? `<button type="button" class="btn btn-success btn-sm" onclick="handleAdminConfirmManualPayment('${escapeHtml(c.id)}', 'EFECTIVO')">💵 Cobré Efectivo</button>
@@ -1683,10 +2341,16 @@ async function handleWebChatSubmit(event) {
       state.webChatHistory = state.webChatHistory.slice(state.webChatHistory.length - 12);
     }
 
+    const checkoutMatch = reply.match(/https:\/\/checkout\.(?:bold|wompi)\.co\/[^\s<)]+/i);
+    const payCtaHtml = checkoutMatch
+      ? `<div><a href="${escapeHtml(checkoutMatch[0])}" class="web-chat-pay-btn">💳 Ir Directo a Pagar Ahora</a></div>`
+      : '';
+
     box.innerHTML += `
       <div class="chat-bubble chat-bubble-bot">
         <div style="font-size:0.68rem; font-weight:800; opacity:0.75; margin-bottom:0.15rem;">Spa Superlook Concierge ✨</div>
         <div>${linkifySafeText(reply)}</div>
+        ${payCtaHtml}
       </div>
     `;
     box.scrollTop = box.scrollHeight;

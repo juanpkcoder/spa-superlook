@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="robots" content="noindex, nofollow" />
+  <meta name="theme-color" content="#9e3363" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Agenda Mamá" />
+  <title>Panel Privado Mamá · Spa Superlook</title>
+  <link rel="manifest" href="/manifest-mama.json" />
+  <link rel="apple-touch-icon" href="/assets/logo-superlook-256.jpg" />
+  <link rel="icon" type="image/svg+xml" href="/assets/logo-superlook.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body data-page="admin">
+  <!-- Fondo decorativo estático ligero -->
+  <div class="ambient-bg" aria-hidden="true"></div>
+
+  <header class="site-header">
+    <div class="header-container">
+      <div class="brand-box">
+        <div class="brand-logo">
+          <img src="/assets/logo-superlook-256.jpg" width="56" height="56" decoding="async" alt="Logo Spa Superlook" onerror="this.src='/assets/logo-superlook.svg'" />
+        </div>
+        <div>
+          <div class="brand-tag">🔒 Puerta Privada · Administración</div>
+          <h1 class="brand-title">Panel Mamá · Spa Superlook</h1>
+        </div>
+      </div>
+
+      <div style="display:flex; gap:0.5rem; align-items:center;">
+        <a href="/" class="btn btn-secondary btn-sm">🌸 Ver Página Clientas</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="main-wrapper">
+    <section id="viewAdmin" class="view-section animate-view">
+      <!-- Login Administrativo -->
+      <div id="adminLoginCard" class="card card-pink max-w-500">
+        <div class="card-header">
+          <div>
+            <h2>🔒 Ingreso Privado · Mamá</h2>
+            <p class="card-subtitle">Inicia sesión para ver tu agenda, aprobar efectivo y sincronizar con Notion</p>
+          </div>
+        </div>
+
+        <form id="adminLoginForm" onsubmit="handleAdminLogin(event)">
+          <div class="form-group">
+            <label for="inputAdminPassword">PIN / Contraseña de Administración</label>
+            <input type="password" id="inputAdminPassword" class="form-control" placeholder="Ingresa tu clave privada" autocomplete="current-password" required />
+          </div>
+          <div id="adminLoginError" class="alert-error hidden"></div>
+          <button type="submit" class="btn btn-primary btn-block btn-animated">
+            🔓 Entrar a Mi Panel Privado
+          </button>
+        </form>
+      </div>
+
+      <!-- Contenido del Dashboard Privado (visible tras autenticarse) -->
+      <div id="adminDashboardContent" class="hidden">
+        <div class="admin-toolbar">
+          <div>
+            <h2>🩵 Control de Agenda, Notion y Métricas</h2>
+            <p class="card-subtitle">Alertas WhatsApp activas al <strong>573102319617</strong> · Puerta privada <code>/panel-mama</code></p>
+          </div>
+          <div class="toolbar-actions">
+            <button type="button" id="btnSyncNotion" class="btn btn-primary" onclick="handleAdminNotionSync()">🗓️ Sincronizar Notion</button>
+            <button type="button" class="btn btn-secondary" onclick="loadAdminData()">🔄 Actualizar</button>
+            <button type="button" class="btn btn-danger-outline" onclick="handleAdminLogout()">Salir</button>
+          </div>
+        </div>
+
+        <!-- 1. Tarjetas de Métricas y Finanzas -->
+        <div class="kpi-grid" id="adminKpiGrid"></div>
+
+        <!-- 1B. Resumen de Caja Organizado por Medio de Pago -->
+        <div class="payment-summary-strip" id="adminPaymentBreakdown"></div>
+
+        <!-- Selector rápido de secciones del Panel de Mamá -->
+        <div class="admin-subtabs" role="tablist" aria-label="Secciones del panel de administración">
+          <button type="button" class="admin-subtab active" data-section="all" onclick="switchAdminSection('all')">📋 Todo</button>
+          <button type="button" class="admin-subtab" data-section="notion" onclick="switchAdminSection('notion')">🗓️ Notion <span id="adminNotionStatusDot"></span></button>
+          <button type="button" class="admin-subtab" data-section="efectivo" onclick="switchAdminSection('efectivo')">💵 Efectivo <span id="adminCashPendingBadge"></span></button>
+          <button type="button" class="admin-subtab" data-section="cotizaciones" onclick="switchAdminSection('cotizaciones')">📸 Cotizaciones <span id="adminQuotesPendingBadge"></span></button>
+          <button type="button" class="admin-subtab" data-section="turnos" onclick="switchAdminSection('turnos')">🌅 Turnos</button>
+          <button type="button" class="admin-subtab" data-section="caja" onclick="switchAdminSection('caja')">🧾 Ingreso / QR</button>
+          <button type="button" class="admin-subtab" data-section="chats" onclick="switchAdminSection('chats')">💬 Chats</button>
+          <button type="button" class="admin-subtab" data-section="tickets" onclick="switchAdminSection('tickets')">🎟️ Tickets</button>
+          <button type="button" class="admin-subtab" data-section="servicios" onclick="switchAdminSection('servicios')">✨ Servicios</button>
+        </div>
+
+        <!-- 1B0. Conexión directa y sincronización bidireccional con Notion / Notion Calendar -->
+        <div id="adminSecNotion" class="card card-blue admin-panel-sec" style="margin-bottom: 1.35rem;">
+          <div class="card-header">
+            <div>
+              <h3>🗓️ Conexión Directa con Notion & Notion Calendar</h3>
+              <p class="card-subtitle">Conecta la cuenta de Notion de Mamá aquí una sola vez: todas las reservas de la web y WhatsApp aparecerán en su calendario del celular, y las citas que ella anote manualmente en Notion bloquearán el horario en la web.</p>
+            </div>
+            <span id="notionConnectionBadge" class="status-badge status-PENDIENTE_PAGO">Verificando...</span>
+          </div>
+
+          <div id="notionStatusSummary" class="notion-status-box">
+            Consultando estado de conexión con Notion...
+          </div>
+
+          <form id="adminNotionConnectForm" class="service-admin-form" style="background: var(--blue-50); border-color: var(--blue-200); margin-top: 0.9rem;" onsubmit="handleAdminNotionConnect(event)">
+            <div class="form-row">
+              <div class="form-group">
+                <label for="inputNotionToken">Token de Integración de Notion (ntn_... / secret_...)</label>
+                <input type="password" id="inputNotionToken" class="form-control" placeholder="Pega aquí tu Internal Integration Secret" autocomplete="off" />
+              </div>
+              <div class="form-group">
+                <label for="inputNotionDatabase">Enlace o ID de la Base de Datos ("Agenda Spa Superlook")</label>
+                <input type="text" id="inputNotionDatabase" class="form-control" placeholder="Pega el link completo de tu base de datos de Notion" autocomplete="off" />
+              </div>
+            </div>
+
+            <div class="admin-item-actions" style="margin-top: 0.35rem;">
+              <button type="submit" id="btnConnectNotion" class="btn btn-primary">
+                🔗 Conectar, Crear Columnas y Sincronizar Notion
+              </button>
+              <button type="button" id="btnSyncNotionCard" class="btn btn-secondary" onclick="handleAdminNotionSync()">
+                🔄 Sincronizar Agenda Ahora
+              </button>
+              <button type="button" id="btnDisconnectNotion" class="btn btn-danger-outline hidden" onclick="handleAdminNotionDisconnect()">
+                🔌 Desconectar
+              </button>
+            </div>
+
+            <details class="notion-guide-details">
+              <summary>📖 ¿Cómo obtener el Token y el enlace en 2 minutos?</summary>
+              <ol>
+                <li>En la cuenta de Notion de tu mamá, crea una página nueva y elige <strong>Table / Database (Full page)</strong> con el nombre <code>Agenda Spa Superlook</code>.</li>
+                <li>Entra a <a href="https://www.notion.so/profile/integrations" target="_blank" rel="noopener">notion.so/profile/integrations</a> → <strong>New integration</strong> → dale un nombre (ej. <code>Spa Superlook</code>) → copia el <strong>Internal Integration Secret</strong> (<code>ntn_...</code>).</li>
+                <li>Vuelve a tu base de datos <code>Agenda Spa Superlook</code>, toca los 3 puntos (<code>•••</code>) arriba a la derecha → <strong>Connections</strong> → selecciona <code>Spa Superlook</code>.</li>
+                <li>Copia el enlace de esa base de datos (<code>Share → Copy link</code>), pégalo arriba junto con el token y toca <strong>Conectar</strong>. El sistema creará las columnas automáticamente y ya podrás abrirla en la app <strong>Notion Calendar</strong> del celular.</li>
+              </ol>
+            </details>
+          </form>
+        </div>
+
+        <!-- 1B1. Solicitudes de Pago en Efectivo pendientes de Aprobación de Mamá -->
+        <div id="adminSecEfectivo" class="card card-pink admin-panel-sec" style="margin-bottom: 1.35rem;">
+          <div class="card-header">
+            <div>
+              <h3>💵 Solicitudes de Pago en Efectivo por Aprobar</h3>
+              <p class="card-subtitle">También puedes aprobar desde tu WhatsApp personal o corporativo respondiendo <code>ACEPTAR EFE-101</code> o <code>RECHAZAR EFE-101</code>, o cambiando el estado en Notion</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="loadAdminData()">🔄 Refrescar</button>
+          </div>
+          <div id="adminCashRequestsContainer" class="admin-list">
+            <div class="empty-state">No hay solicitudes de pago en efectivo pendientes por aprobar.</div>
+          </div>
+        </div>
+
+        <!-- 1B2. Cotizaciones de Fotos / Diseños para Aprobar o Ajustar Precio -->
+        <div id="adminSecCotizaciones" class="card card-blue admin-panel-sec" style="margin-bottom: 1.35rem;">
+          <div class="card-header">
+            <div>
+              <h3>📸 Cotizaciones por Aprobar (Fotos Uñas / Cabello)</h3>
+              <p class="card-subtitle">También puedes aprobar directo desde tu WhatsApp respondiendo <code>APROBAR COT-101</code> o <code>PRECIO COT-101 85000</code></p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="loadAdminQuotes()">🔄 Refrescar</button>
+          </div>
+          <div id="adminQuotesContainer" class="admin-list">
+            <div class="empty-state">Aún no hay cotizaciones pendientes por revisar.</div>
+          </div>
+        </div>
+
+        <!-- 1C. Registro Manual de Cita e Ingreso -->
+        <div id="adminSecCaja" class="card card-pink admin-panel-sec" style="margin-bottom: 1.35rem;">
+          <div class="card-header">
+            <div>
+              <h3>💵 Registrar Ingreso o Cita Manual (Efectivo · QR · Transferencia)</h3>
+              <p class="card-subtitle">Cuando te agendan por tu WhatsApp personal o te pagan directo en efectivo, QR o transferencia, regístralo aquí (o directo en Notion) para sumarlo a tu caja y bloquear el turno</p>
+            </div>
+          </div>
+
+          <form id="adminManualBookingForm" class="manual-income-form" onsubmit="handleAdminManualBooking(event)">
+            <div class="form-row">
+              <div class="form-group">
+                <label for="manNombre">Nombre de la Clienta</label>
+                <input type="text" id="manNombre" class="form-control" placeholder="Ej: Laura Martínez" required />
+              </div>
+              <div class="form-group">
+                <label for="manTelefono">WhatsApp Clienta (Opcional)</label>
+                <input type="tel" id="manTelefono" class="form-control" placeholder="Ej: 3105551234" />
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group">
+                <label for="manServicio">Servicio Realizado / Agendado</label>
+                <select id="manServicio" class="form-control" onchange="onManualServiceChange()" required></select>
+              </div>
+              <div class="form-group">
+                <label for="manMonto">Valor Recibido (COP)</label>
+                <input type="number" id="manMonto" class="form-control" min="1000" step="1000" placeholder="Ej: 120000" required />
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group">
+                <label for="manFecha">Fecha del Turno</label>
+                <input type="date" id="manFecha" class="form-control" required />
+              </div>
+              <div class="form-group">
+                <label for="manHora">Hora del Turno</label>
+                <input type="time" id="manHora" class="form-control" value="10:00" required />
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label>Medio de Pago Recibido</label>
+              <div class="payment-method-pills" id="manMetodoPills">
+                <button type="button" class="pay-pill active" data-method="EFECTIVO" onclick="selectManualPaymentMethod('EFECTIVO')">💵 Efectivo</button>
+                <button type="button" class="pay-pill" data-method="QR" onclick="selectManualPaymentMethod('QR')">📲 Código QR</button>
+                <button type="button" class="pay-pill" data-method="TRANSFERENCIA" onclick="selectManualPaymentMethod('TRANSFERENCIA')">🏦 Transferencia</button>
+                <button type="button" class="pay-pill" data-method="BOLD" onclick="selectManualPaymentMethod('BOLD')">💳 Bold / Tarjeta</button>
+              </div>
+              <input type="hidden" id="manMetodoPago" value="EFECTIVO" />
+            </div>
+
+            <div class="form-row">
+              <div class="form-group">
+                <label for="manEstado">Estado del Pago</label>
+                <select id="manEstado" class="form-control">
+                  <option value="CONFIRMADA">✅ Pagado y Confirmado (Suma a Caja)</option>
+                  <option value="PENDIENTE_PAGO">⏳ Agendado (Pendiente por Pagar)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="manReferencia">Nota / # Comprobante QR o Transferencia (Opcional)</label>
+                <input type="text" id="manReferencia" class="form-control" placeholder="Ej: QR Nequi #8421 / Efectivo completo" />
+              </div>
+            </div>
+
+            <label class="checkbox-inline">
+              <input type="checkbox" id="manNotificarWpp" checked />
+              <span>Enviar confirmación del ticket al WhatsApp de la clienta (si ingresaste su número)</span>
+            </label>
+
+            <button type="submit" id="btnSaveManualBooking" class="btn btn-primary btn-block btn-animated" style="margin-top:0.85rem;">
+              💾 Guardar Ingreso y Bloquear Turno en Agenda
+            </button>
+          </form>
+        </div>
+
+        <!-- 2. Tablero Visual de Turnos / Tickets por Jornada -->
+        <div id="adminSecTurnos" class="card card-blue admin-panel-sec" style="margin-bottom: 1.35rem;">
+          <div class="card-header">
+            <div>
+              <h3>🌅 Turnos y Tickets Organizados por Jornada</h3>
+              <p class="card-subtitle">Visualiza tus citas del día o todas las reservas agrupadas por turno</p>
+            </div>
+            <div class="admin-filters-bar">
+              <input type="date" id="adminFilterFecha" class="form-control select-sm" onchange="renderAdminTurnosPorJornada()" title="Filtrar por fecha específica (vacío = todas)" />
+              <button type="button" class="btn btn-secondary btn-sm" onclick="clearAdminDateFilter()">Ver Todas</button>
+              <select id="adminFilterEstado" class="form-control select-sm" onchange="renderAdminTurnosPorJornada(); renderAdminCitas();">
+                <option value="TODOS">Todos los estados</option>
+                <option value="PENDIENTE_APROBACION">💵 Por Aprobar (Efectivo)</option>
+                <option value="CONFIRMADA">✅ Confirmadas</option>
+                <option value="PENDIENTE_PAGO">⏳ Pendientes de Pago Online</option>
+                <option value="REEMBOLSO_MANUAL_PENDIENTE">⚠️ Reembolso 80% Pendiente</option>
+                <option value="REEMBOLSADA">🔄 Reembolsadas (80%)</option>
+                <option value="CANCELADA">❌ Canceladas</option>
+              </select>
+              <select id="adminFilterMetodo" class="form-control select-sm" onchange="renderAdminTurnosPorJornada(); renderAdminCitas();">
+                <option value="TODOS">Todos los medios de pago</option>
+                <option value="EFECTIVO">💵 Efectivo</option>
+                <option value="QR">📲 Código QR</option>
+                <option value="TRANSFERENCIA">🏦 Transferencia</option>
+                <option value="ONLINE">💳 Online (Bold / Wompi)</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="adminShiftsBoard" class="shifts-board"></div>
+        </div>
+
+        <!-- 2B. Respaldo de Chats WhatsApp Business -->
+        <div id="adminSecChats" class="card card-pink admin-panel-sec" style="margin-bottom: 1.35rem;">
+          <div class="card-header">
+            <div>
+              <h3>💬 Respaldo de Chats WhatsApp Business (+57 312 4597896)</h3>
+              <p class="card-subtitle">Si Mamá responde directo desde la app de WhatsApp Business (Coexistencia), el Bot se pausa solo en ese chat. Aquí queda respaldo y control manual por si se necesita.</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="loadAdminChats()">🔄 Refrescar</button>
+          </div>
+          <div id="adminChatsContainer" class="chats-inbox-grid">
+            <div class="empty-state">Aún no hay conversaciones registradas en el WhatsApp Business.</div>
+          </div>
+        </div>
+
+        <div class="grid-two-cols" id="adminSecBottomGrid">
+          <!-- 3. Historial Completo de Tickets y Reembolsos -->
+          <div id="adminSecTickets" class="card card-blue admin-panel-sec">
+            <div class="card-header">
+              <div>
+                <h3>🎟️ Todos los Tickets y Gestión de Reembolsos (80%)</h3>
+                <p class="card-subtitle">Cancela reservas o marca como pagadas las devoluciones del 80%</p>
+              </div>
+            </div>
+            <div id="adminCitasList" class="admin-list"></div>
+          </div>
+
+          <!-- 4. Editor del Catálogo de Servicios por Categoría -->
+          <div id="adminSecServicios" class="card card-pink admin-panel-sec">
+            <div class="card-header">
+              <div>
+                <h3>✨ Catálogo de Servicios y Precios</h3>
+                <p class="card-subtitle">Crea, edita o pausa tratamientos por categoría</p>
+              </div>
+            </div>
+
+            <form id="adminServiceForm" class="service-admin-form" onsubmit="handleSaveService(event)">
+              <input type="hidden" id="srvEditId" value="" />
+              <div class="form-row">
+                <div class="form-group">
+                  <label for="srvCategoria">Categoría</label>
+                  <input type="text" id="srvCategoria" class="form-control" placeholder="Ej: Capilar, Facial, Uñas, Spa..." required />
+                </div>
+                <div class="form-group">
+                  <label for="srvNombre">Nombre del Servicio</label>
+                  <input type="text" id="srvNombre" class="form-control" placeholder="Ej: Limpieza Facial Profunda" required />
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label for="srvDescripcion">Descripción</label>
+                <input type="text" id="srvDescripcion" class="form-control" placeholder="Detalle del procedimiento" required />
+              </div>
+
+              <div class="form-row">
+                <div class="form-group">
+                  <label for="srvDuracion">Duración (minutos)</label>
+                  <input type="number" id="srvDuracion" class="form-control" min="15" step="15" value="60" required />
+                </div>
+                <div class="form-group">
+                  <label for="srvPrecio">Precio Total (COP)</label>
+                  <input type="number" id="srvPrecio" class="form-control" min="1000" step="1000" placeholder="Ej: 120000" required />
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" id="btnSaveService" class="btn btn-primary">➕ Guardar Servicio</button>
+                <button type="button" id="btnCancelEditService" class="btn btn-secondary hidden" onclick="resetServiceForm()">Cancelar Edición</button>
+              </div>
+            </form>
+
+            <div id="adminServicesList" class="admin-list"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p>
+      <strong>Spa Superlook</strong> · Portal Privado de Administración · Transversal 86A #83A-30
+    </p>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

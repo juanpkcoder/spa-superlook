@@ -1,0 +1,566 @@
+import {
+  CASH_PENDING_TX_MARKER,
+  ChatSesionRow,
+  CitaConServicioRow,
+  Env,
+  formatCOP,
+  isPendingCashApprovalCita,
+  NOMBRE_OFICIAL_NEGOCIO,
+  ServicioRow,
+} from '../types';
+import { buildAdminCashDecisionUrl, buildClientCitaUrl } from './security';
+import {
+  isAuthorizedAdminPhone,
+  normalizeWhatsAppPhone,
+  notifyAdminPhonesText,
+  sendWhatsAppText,
+} from './whatsapp';
+import {
+  formatBogotaDateTimeReadable,
+  getBogotaDayUtcBounds,
+  getTodayBogotaYmd,
+} from './availability';
+import { syncCitaToNotion } from './notion';
+import { parseChatSession } from './gemini-bot';
+
+export const CASH_SEQ_STORAGE_KEY = '__CASH_SEQ__';
+
+async function getNextCashRequestCode(db: D1Database): Promise<string> {
+  let seq = 100;
+  try {
+    const row = await db
+      .prepare('SELECT historial_json FROM chat_sesiones WHERE telefono = ?1')
+      .bind(CASH_SEQ_STORAGE_KEY)
+      .first<Pick<ChatSesionRow, 'historial_json'>>();
+    if (row?.historial_json) {
+      const parsed = JSON.parse(row.historial_json) as { seq?: number };
+      if (typeof parsed.seq === 'number' && parsed.seq >= 100) {
+        seq = parsed.seq;
+      }
+    }
+  } catch {
+    // Continuar con secuencia por defecto
+  }
+
+  const nextSeq = seq + 1;
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO chat_sesiones (telefono, historial_json, updated_at)
+       VALUES (?1, ?2, ?3)
+       ON CONFLICT(telefono) DO UPDATE SET
+         historial_json = excluded.historial_json,
+         updated_at = excluded.updated_at`
+    )
+    .bind(CASH_SEQ_STORAGE_KEY, JSON.stringify({ seq: nextSeq }), nowIso)
+    .run()
+    .catch(() => {});
+
+  return `EFE-${nextSeq}`;
+}
+
+export interface CreateCashRequestParams {
+  clienteNombre: string;
+  clienteTelefono: string;
+  servicio: ServicioRow;
+  fechaHoraInicioIso: string;
+  fechaHoraFinIso: string;
+}
+
+export interface CreateCashRequestResult {
+  citaId: string;
+  code: string;
+  estadoAlmacenado: 'PENDIENTE_APROBACION' | 'PENDIENTE_PAGO';
+  montoTotal: number;
+  montoReembolso80: number;
+  montoRetencion20: number;
+  createdAt: string;
+  citaManageUrl: string;
+  citaAccessToken: string;
+  decisionUrl: string;
+}
+
+/**
+ * Crea una solicitud de reserva con pago en efectivo sujeta a aprobación de Mamá.
+ * Usa estado `PENDIENTE_APROBACION` y tiene fallback automático a `PENDIENTE_PAGO` + marcador
+ * `SOLICITUD_EFECTIVO_PENDIENTE` si la base de datos aún no ha corrido el ALTER TABLE.
+ */
+export async function createCashApprovalRequest(
+  env: Env,
+  params: CreateCashRequestParams
+): Promise<CreateCashRequestResult> {
+  const citaId = crypto.randomUUID();
+  const code = await getNextCashRequestCode(env.DB);
+  const montoTotal = params.servicio.precio_cop;
+  const montoReembolso80 = Math.round(montoTotal * 0.8);
+  const montoRetencion20 = montoTotal - montoReembolso80;
+  const createdAt = new Date().toISOString();
+
+  let estadoAlmacenado: 'PENDIENTE_APROBACION' | 'PENDIENTE_PAGO' = 'PENDIENTE_APROBACION';
+
+  const insertSql = `INSERT INTO citas (
+    id, cliente_nombre, cliente_telefono, servicio_id,
+    fecha_hora_inicio, fecha_hora_fin, estado,
+    monto_total, monto_reembolso_80, wompi_reference,
+    wompi_transaction_id, metodo_pago, recordatorio_24h, recordatorio_2h, created_at
+  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, ?13)`;
+
+  try {
+    await env.DB.prepare(insertSql)
+      .bind(
+        citaId,
+        params.clienteNombre,
+        params.clienteTelefono,
+        params.servicio.id,
+        params.fechaHoraInicioIso,
+        params.fechaHoraFinIso,
+        'PENDIENTE_APROBACION',
+        montoTotal,
+        montoReembolso80,
+        code,
+        CASH_PENDING_TX_MARKER,
+        'EFECTIVO',
+        createdAt
+      )
+      .run();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // Fallback sin caída si el CHECK constraint antiguo de citas.estado aún no incluye PENDIENTE_APROBACION
+    if (msg.toLowerCase().includes('check') || msg.toLowerCase().includes('constraint')) {
+      estadoAlmacenado = 'PENDIENTE_PAGO';
+      await env.DB.prepare(insertSql)
+        .bind(
+          citaId,
+          params.clienteNombre,
+          params.clienteTelefono,
+          params.servicio.id,
+          params.fechaHoraInicioIso,
+          params.fechaHoraFinIso,
+          'PENDIENTE_PAGO',
+          montoTotal,
+          montoReembolso80,
+          code,
+          CASH_PENDING_TX_MARKER,
+          'EFECTIVO',
+          createdAt
+        )
+        .run();
+    } else {
+      throw err;
+    }
+  }
+
+  const [{ token: citaAccessToken, url: citaManageUrl }, decisionUrl] = await Promise.all([
+    buildClientCitaUrl(env, citaId),
+    buildAdminCashDecisionUrl(env, citaId),
+  ]);
+
+  return {
+    citaId,
+    code,
+    estadoAlmacenado,
+    montoTotal,
+    montoReembolso80,
+    montoRetencion20,
+    createdAt,
+    citaManageUrl,
+    citaAccessToken,
+    decisionUrl,
+  };
+}
+
+/**
+ * Envía alertas de nueva solicitud en efectivo a Mamá (teléfono personal + corporativo)
+ * y confirmación de recepción a la clienta, y sincroniza con Notion.
+ */
+export async function dispatchCashRequestNotifications(
+  env: Env,
+  params: {
+    citaId: string;
+    code: string;
+    clienteNombre: string;
+    clienteTelefono: string;
+    servicio: ServicioRow;
+    fechaHoraInicioIso: string;
+    fechaHoraFinIso: string;
+    montoTotal: number;
+    montoReembolso80: number;
+    createdAt: string;
+    citaManageUrl: string;
+    decisionUrl: string;
+  }
+): Promise<void> {
+  const cleanPhone = normalizeWhatsAppPhone(params.clienteTelefono);
+  const fechaLegible = formatBogotaDateTimeReadable(params.fechaHoraInicioIso);
+
+  const adminMsg =
+    `💵⏳ *[${NOMBRE_OFICIAL_NEGOCIO} · Solicitud Pago en Efectivo ${params.code}]*\n\n` +
+    `Una clienta solicitó reservar pagando en *EFECTIVO* y espera tu decisión:\n` +
+    `• *Clienta:* ${params.clienteNombre} (+${cleanPhone})\n` +
+    `• *Chat directo:* https://wa.me/${cleanPhone}\n` +
+    `• *Servicio:* ${params.servicio.nombre}\n` +
+    `• *Fecha/Hora:* ${fechaLegible}\n` +
+    `• *Valor a cobrar en efectivo:* ${formatCOP(params.montoTotal)}\n` +
+    `_(El horario queda apartado 2 horas mientras decides)_\n\n` +
+    `👇 *Responde aquí desde tu WhatsApp:*\n` +
+    `✅ *ACEPTAR ${params.code}*\n` +
+    `❌ *RECHAZAR ${params.code} motivo opcional*\n\n` +
+    `⚡ *O decide en 1 toque aquí:*\n${params.decisionUrl}`;
+
+  const clientMsg =
+    `💵✨ *Solicitud de Reserva en Efectivo Recibida (${params.code}) · ${NOMBRE_OFICIAL_NEGOCIO}*\n\n` +
+    `Hola *${params.clienteNombre}*, recibimos tu solicitud de cita con pago en *efectivo*:\n` +
+    `• *Servicio:* ${params.servicio.nombre}\n` +
+    `• *Fecha/Hora:* ${fechaLegible}\n` +
+    `• *Valor en efectivo:* ${formatCOP(params.montoTotal)}\n\n` +
+    `⏳ Tu turno quedó pre-apartado mientras nuestra especialista revisa y aprueba tu solicitud. Apenas confirme te avisaremos aquí mismo por WhatsApp 🌸.\n` +
+    `🎟️ *Estado de tu solicitud:* ${params.citaManageUrl}`;
+
+  const citaForNotion: CitaConServicioRow = {
+    id: params.citaId,
+    cliente_nombre: params.clienteNombre,
+    cliente_telefono: params.clienteTelefono,
+    servicio_id: params.servicio.id,
+    servicio_nombre: params.servicio.nombre,
+    servicio_categoria: params.servicio.categoria,
+    fecha_hora_inicio: params.fechaHoraInicioIso,
+    fecha_hora_fin: params.fechaHoraFinIso,
+    estado: 'PENDIENTE_APROBACION',
+    monto_total: params.montoTotal,
+    monto_reembolso_80: params.montoReembolso80,
+    wompi_reference: params.code,
+    wompi_transaction_id: CASH_PENDING_TX_MARKER,
+    metodo_pago: 'EFECTIVO',
+    recordatorio_24h: 0,
+    recordatorio_2h: 0,
+    created_at: params.createdAt,
+  };
+
+  await Promise.allSettled([
+    notifyAdminPhonesText(env, adminMsg),
+    sendWhatsAppText(env, cleanPhone, clientMsg),
+    syncCitaToNotion(env, citaForNotion, 'Web'),
+  ]);
+}
+
+/**
+ * Aprueba o rechaza una solicitud de pago en efectivo, notifica a la clienta y actualiza Notion.
+ */
+export async function resolveCashApprovalRequest(
+  env: Env,
+  params: {
+    citaIdOrCode?: string;
+    decision: 'APROBAR' | 'RECHAZAR';
+    motivo?: string;
+    decidedVia?: 'WHATSAPP' | 'PANEL' | 'LINK_RAPIDO' | 'NOTION';
+  }
+): Promise<{ ok: boolean; cita?: CitaConServicioRow; error?: string }> {
+  let cita: CitaConServicioRow | null = null;
+  const key = (params.citaIdOrCode || '').trim();
+
+  if (key) {
+    cita = await env.DB.prepare(
+      `SELECT c.*, s.nombre AS servicio_nombre, s.categoria AS servicio_categoria
+       FROM citas c
+       LEFT JOIN servicios s ON s.id = c.servicio_id
+       WHERE c.id = ?1 OR UPPER(COALESCE(c.wompi_reference, '')) = UPPER(?1)
+       LIMIT 1`
+    )
+      .bind(key)
+      .first<CitaConServicioRow>();
+  } else {
+    // Última solicitud pendiente de efectivo
+    cita = await env.DB.prepare(
+      `SELECT c.*, s.nombre AS servicio_nombre, s.categoria AS servicio_categoria
+       FROM citas c
+       LEFT JOIN servicios s ON s.id = c.servicio_id
+       WHERE c.estado = 'PENDIENTE_APROBACION'
+          OR (c.estado = 'PENDIENTE_PAGO' AND c.wompi_transaction_id = ?1)
+       ORDER BY c.created_at DESC
+       LIMIT 1`
+    )
+      .bind(CASH_PENDING_TX_MARKER)
+      .first<CitaConServicioRow>();
+  }
+
+  if (!cita) {
+    return {
+      ok: false,
+      error: key
+        ? `No encontré ninguna solicitud con código o ID "${key}".`
+        : 'No tienes solicitudes de pago en efectivo pendientes en este momento.',
+    };
+  }
+
+  if (!isPendingCashApprovalCita(cita)) {
+    return {
+      ok: false,
+      error: `La cita ${cita.wompi_reference || cita.id.slice(0, 8)} ya está en estado ${cita.estado}.`,
+    };
+  }
+
+  const servicioNombre = cita.servicio_nombre || `Servicio #${cita.servicio_id}`;
+  const fechaLegible = formatBogotaDateTimeReadable(cita.fecha_hora_inicio);
+  const cleanPhone = normalizeWhatsAppPhone(cita.cliente_telefono || '');
+  const viaTag = params.decidedVia || 'PANEL';
+
+  if (params.decision === 'APROBAR') {
+    await env.DB.prepare(
+      `UPDATE citas
+       SET estado = 'CONFIRMADA',
+           metodo_pago = 'EFECTIVO',
+           wompi_transaction_id = ?1
+       WHERE id = ?2`
+    )
+      .bind(`EFECTIVO_APROBADO_${viaTag}`, cita.id)
+      .run();
+
+    const updatedCita: CitaConServicioRow = {
+      ...cita,
+      estado: 'CONFIRMADA',
+      metodo_pago: 'EFECTIVO',
+      wompi_transaction_id: `EFECTIVO_APROBADO_${viaTag}`,
+    };
+
+    const { url: manageUrl } = await buildClientCitaUrl(env, cita.id);
+    const clientApprovedMsg =
+      `✅ *¡Tu cita en efectivo fue ACEPTADA y CONFIRMADA en ${NOMBRE_OFICIAL_NEGOCIO}!* 🌸\n\n` +
+      `Hola *${cita.cliente_nombre}*, nuestra especialista aprobó tu solicitud (*${cita.wompi_reference || 'EFECTIVO'}*):\n` +
+      `• *Servicio:* ${servicioNombre}\n` +
+      `• *Fecha/Hora:* ${fechaLegible}\n` +
+      `• *Pago en efectivo al asistir:* ${formatCOP(cita.monto_total)}\n` +
+      `• *Ubicación:* Transversal 86A #83A-30\n` +
+      `• *Tu ticket privado:* ${manageUrl}\n\n` +
+      `¡Te esperamos con mucho cariño! Si necesitas cambiar o cancelar, avísanos con anticipación ✨.`;
+
+    await Promise.allSettled([
+      cleanPhone && cleanPhone !== '0000000000'
+        ? sendWhatsAppText(env, cleanPhone, clientApprovedMsg)
+        : Promise.resolve(),
+      syncCitaToNotion(env, updatedCita),
+    ]);
+
+    return { ok: true, cita: updatedCita };
+  }
+
+  // RECHAZAR: liberar el turno inmediatamente
+  const motivo = (params.motivo || '').trim();
+  await env.DB.prepare(
+    `UPDATE citas
+     SET estado = 'CANCELADA',
+         wompi_transaction_id = ?1
+     WHERE id = ?2`
+  )
+    .bind(`EFECTIVO_RECHAZADO_${viaTag}`, cita.id)
+    .run();
+
+  const updatedCita: CitaConServicioRow = {
+    ...cita,
+    estado: 'CANCELADA',
+    wompi_transaction_id: `EFECTIVO_RECHAZADO_${viaTag}`,
+  };
+
+  const webUrl = env.DASHBOARD_URL || 'https://spa-superlook.vercel.app';
+  const clientRejectMsg =
+    `🌸 *Actualización sobre tu solicitud ${cita.wompi_reference || ''} · ${NOMBRE_OFICIAL_NEGOCIO}*\n\n` +
+    `Hola *${cita.cliente_nombre}*, en este momento no pudimos aprobar el pago en efectivo para tu turno de *${servicioNombre}* (${fechaLegible}).` +
+    (motivo ? `\n💬 *Nota de la especialista:* _"${motivo}"_` : '') +
+    `\n\nSi deseas asegurar tu cita con confirmación inmediata, puedes agendar y pagar en línea directamente aquí:\n${webUrl} ✨`;
+
+  await Promise.allSettled([
+    cleanPhone && cleanPhone !== '0000000000'
+      ? sendWhatsAppText(env, cleanPhone, clientRejectMsg)
+      : Promise.resolve(),
+    syncCitaToNotion(env, updatedCita),
+  ]);
+
+  return { ok: true, cita: updatedCita };
+}
+
+/**
+ * Intercepta comandos enviados por Mamá desde cualquiera de sus teléfonos autorizados
+ * (personal o corporativo) para aprobar/rechazar efectivo, consultar agenda o controlar el bot.
+ */
+export async function handleAdminWhatsAppCashAndAgendaCommand(
+  env: Env,
+  fromPhone: string,
+  incomingText: string
+): Promise<boolean> {
+  if (!isAuthorizedAdminPhone(env, fromPhone)) {
+    return false;
+  }
+
+  const text = (incomingText || '').trim();
+  if (!text) return false;
+  const senderClean = normalizeWhatsAppPhone(fromPhone);
+
+  // 1. ACEPTAR / APROBAR EFE-101
+  const acceptMatch = text.match(/^(?:aceptar|aprobar|confirmar|ok|si|sí)\s+(efe-\d+)$/i);
+  if (acceptMatch) {
+    const code = acceptMatch[1].toUpperCase();
+    const res = await resolveCashApprovalRequest(env, {
+      citaIdOrCode: code,
+      decision: 'APROBAR',
+      decidedVia: 'WHATSAPP',
+    });
+    if (!res.ok || !res.cita) {
+      await sendWhatsAppText(env, senderClean, `⚠️ ${res.error || 'No se pudo aprobar la solicitud.'}`);
+      return true;
+    }
+    await sendWhatsAppText(
+      env,
+      senderClean,
+      `✅ *¡Listo!* Solicitud *${code}* ACEPTADA.\n` +
+        `• *Clienta:* ${res.cita.cliente_nombre}\n` +
+        `• *Servicio:* ${res.cita.servicio_nombre || 'Servicio'}\n` +
+        `• *Fecha:* ${formatBogotaDateTimeReadable(res.cita.fecha_hora_inicio)}\n` +
+        `• *Efectivo:* ${formatCOP(res.cita.monto_total)}\n\n` +
+        `Ya le enviamos la confirmación a la clienta por WhatsApp y actualizamos tu agenda en Notion 📅.`
+    );
+    return true;
+  }
+
+  // 2. RECHAZAR EFE-101 [motivo]
+  const rejectMatch = text.match(/^(?:rechazar|cancelar|denegar|no)\s+(efe-\d+)(?:\s+(.+))?$/i);
+  if (rejectMatch) {
+    const code = rejectMatch[1].toUpperCase();
+    const motivo = (rejectMatch[2] || '').trim();
+    const res = await resolveCashApprovalRequest(env, {
+      citaIdOrCode: code,
+      decision: 'RECHAZAR',
+      motivo: motivo || undefined,
+      decidedVia: 'WHATSAPP',
+    });
+    if (!res.ok || !res.cita) {
+      await sendWhatsAppText(env, senderClean, `⚠️ ${res.error || 'No se pudo rechazar la solicitud.'}`);
+      return true;
+    }
+    await sendWhatsAppText(
+      env,
+      senderClean,
+      `❌ Solicitud *${code}* rechazada y horario liberado. Ya avisamos amablemente a *${res.cita.cliente_nombre}* y actualizamos Notion.`
+    );
+    return true;
+  }
+
+  // 3. Listar solicitudes de efectivo pendientes
+  if (/^(?:efectivo|solicitudes|efectivo\s+pendiente|ver\s+solicitudes)$/i.test(text)) {
+    const { results } = await env.DB.prepare(
+      `SELECT c.*, s.nombre AS servicio_nombre
+       FROM citas c
+       LEFT JOIN servicios s ON s.id = c.servicio_id
+       WHERE c.estado = 'PENDIENTE_APROBACION'
+          OR (c.estado = 'PENDIENTE_PAGO' AND c.wompi_transaction_id = ?1)
+       ORDER BY c.fecha_hora_inicio ASC
+       LIMIT 15`
+    )
+      .bind(CASH_PENDING_TX_MARKER)
+      .all<CitaConServicioRow>();
+
+    const pending = results || [];
+    if (pending.length === 0) {
+      await sendWhatsAppText(
+        env,
+        senderClean,
+        `✅ No tienes solicitudes de pago en efectivo pendientes en *${NOMBRE_OFICIAL_NEGOCIO}*.`
+      );
+      return true;
+    }
+
+    const lines = pending.map(
+      (c) =>
+        `• *${c.wompi_reference || c.id.slice(0, 8)}* | ${c.cliente_nombre} | ${c.servicio_nombre || 'Servicio'} | ${formatBogotaDateTimeReadable(c.fecha_hora_inicio)} | ${formatCOP(c.monto_total)}`
+    );
+    await sendWhatsAppText(
+      env,
+      senderClean,
+      `💵 *Solicitudes en Efectivo Pendientes (${pending.length})*\n\n${lines.join('\n')}\n\n💡 Responde *ACEPTAR EFE-XXX* o *RECHAZAR EFE-XXX motivo*.`
+    );
+    return true;
+  }
+
+  // 4. Consultar agenda de HOY o MAÑANA desde WhatsApp
+  const agendaMatch = text.match(/^agenda(?:\s+(hoy|ma[ñn]ana))?$/i);
+  if (agendaMatch) {
+    const isTomorrow = Boolean(agendaMatch[1] && /^ma/i.test(agendaMatch[1]));
+    const targetYmd = getTodayBogotaYmd(Date.now() + (isTomorrow ? 24 * 60 * 60 * 1000 : 0));
+    const { dayStartUtc, dayEndUtc } = getBogotaDayUtcBounds(targetYmd);
+
+    const { results } = await env.DB.prepare(
+      `SELECT c.*, s.nombre AS servicio_nombre
+       FROM citas c
+       LEFT JOIN servicios s ON s.id = c.servicio_id
+       WHERE c.fecha_hora_inicio >= ?1
+         AND c.fecha_hora_inicio <= ?2
+         AND c.estado IN ('CONFIRMADA', 'PENDIENTE_APROBACION', 'PENDIENTE_PAGO')
+       ORDER BY c.fecha_hora_inicio ASC`
+    )
+      .bind(dayStartUtc, dayEndUtc)
+      .all<CitaConServicioRow>();
+
+    const citas = (results || []).filter(
+      (c) => c.estado === 'CONFIRMADA' || isPendingCashApprovalCita(c)
+    );
+    const labelDia = isTomorrow ? `MAÑANA (${targetYmd})` : `HOY (${targetYmd})`;
+
+    if (citas.length === 0) {
+      await sendWhatsAppText(
+        env,
+        senderClean,
+        `📅 *Agenda ${labelDia} · ${NOMBRE_OFICIAL_NEGOCIO}*\nNo hay citas registradas para este día.`
+      );
+      return true;
+    }
+
+    const lines = citas.map((c) => {
+      const hhmm = formatBogotaDateTimeReadable(c.fecha_hora_inicio).slice(11, 16);
+      const badge = isPendingCashApprovalCita(c) ? '⏳ Efectivo por aprobar' : '✅ Confirmada';
+      return `• *${hhmm}* — ${c.cliente_nombre} | ${c.servicio_nombre || 'Servicio'} | ${formatCOP(c.monto_total)} (${c.metodo_pago || 'ONLINE'}) · ${badge}`;
+    });
+
+    await sendWhatsAppText(
+      env,
+      senderClean,
+      `📅 *Agenda ${labelDia} (${citas.length} cita/s)*\n\n${lines.join('\n')}`
+    );
+    return true;
+  }
+
+  // 5. Reactivar o pausar el bot para una clienta desde WhatsApp: "BOT 3105551234 ON" / "BOT 3105551234 OFF"
+  const botToggleMatch = text.match(/^bot\s+(\+?\d{10,15})\s+(on|off|activar|pausar)$/i);
+  if (botToggleMatch) {
+    const targetPhone = normalizeWhatsAppPhone(botToggleMatch[1]);
+    const turnOn = /^(?:on|activar)$/i.test(botToggleMatch[2]);
+
+    const existing = await env.DB.prepare(
+      'SELECT telefono, historial_json, updated_at FROM chat_sesiones WHERE telefono = ?1'
+    )
+      .bind(targetPhone)
+      .first<ChatSesionRow>();
+
+    const session = parseChatSession(existing?.historial_json);
+    session.human_takeover = !turnOn;
+    const nowIso = new Date().toISOString();
+
+    await env.DB.prepare(
+      `INSERT INTO chat_sesiones (telefono, historial_json, updated_at)
+       VALUES (?1, ?2, ?3)
+       ON CONFLICT(telefono) DO UPDATE SET
+         historial_json = excluded.historial_json,
+         updated_at = excluded.updated_at`
+    )
+      .bind(targetPhone, JSON.stringify(session), nowIso)
+      .run();
+
+    await sendWhatsAppText(
+      env,
+      senderClean,
+      turnOn
+        ? `🤖 Bot IA *REACTIVADO* para +${targetPhone}.`
+        : `✋ Bot IA *PAUSADO* para +${targetPhone} (atención manual de Mamá).`
+    );
+    return true;
+  }
+
+  return false;
+}

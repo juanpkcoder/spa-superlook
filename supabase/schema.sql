@@ -28,9 +28,11 @@ CREATE TABLE public.citas (
   fecha_hora_fin TEXT NOT NULL,
   estado TEXT NOT NULL CHECK (
     estado IN (
+      'PENDIENTE_APROBACION',
       'PENDIENTE_PAGO',
       'CONFIRMADA',
       'CANCELADA',
+      'RECHAZADA',
       'REEMBOLSO_MANUAL_PENDIENTE',
       'REEMBOLSADA'
     )

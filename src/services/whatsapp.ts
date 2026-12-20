@@ -25,6 +25,52 @@ export function normalizeWhatsAppPhone(phone: string): string {
   return digits;
 }
 
+/**
+ * Devuelve todos los teléfonos autorizados de administración (personal de Mamá + corporativo si se configura en ADMIN_PHONES).
+ */
+export function getAuthorizedAdminPhones(env: Env): string[] {
+  const rawList = [env.ADMIN_PHONE || '', ...(env.ADMIN_PHONES || '').split(/[,;\s]+/)];
+  const unique = new Set<string>();
+  for (const item of rawList) {
+    const clean = normalizeWhatsAppPhone(item);
+    if (clean.length >= 10) {
+      unique.add(clean);
+    }
+  }
+  return Array.from(unique);
+}
+
+/**
+ * Verifica si un número entrante pertenece a la administradora (teléfono personal o corporativo autorizado).
+ */
+export function isAuthorizedAdminPhone(env: Env, phone: string): boolean {
+  const clean = normalizeWhatsAppPhone(phone);
+  if (!clean) return false;
+  return getAuthorizedAdminPhones(env).includes(clean);
+}
+
+/**
+ * Envía una alerta de texto a todos los números administrativos configurados (personal + corporativo).
+ */
+export async function notifyAdminPhonesText(env: Env, bodyText: string): Promise<void> {
+  const phones = getAuthorizedAdminPhones(env);
+  if (phones.length === 0) return;
+  await Promise.allSettled(phones.map((p) => sendWhatsAppText(env, p, bodyText)));
+}
+
+/**
+ * Reenvía una imagen a todos los números administrativos configurados.
+ */
+export async function notifyAdminPhonesImageById(
+  env: Env,
+  mediaId: string,
+  caption: string
+): Promise<void> {
+  const phones = getAuthorizedAdminPhones(env);
+  if (phones.length === 0) return;
+  await Promise.allSettled(phones.map((p) => sendWhatsAppImageById(env, p, mediaId, caption)));
+}
+
 function normalizePhone(phone: string): string {
   return normalizeWhatsAppPhone(phone);
 }

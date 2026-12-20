@@ -6,8 +6,11 @@ import {
   TEXTO_LEGAL_RETENCION_20,
 } from '../types';
 import {
+  getAuthorizedAdminPhones,
+  isAuthorizedAdminPhone,
   normalizeWhatsAppPhone,
-  sendWhatsAppImageById,
+  notifyAdminPhonesImageById,
+  notifyAdminPhonesText,
   sendWhatsAppText,
 } from './whatsapp';
 import { parseChatSession } from './gemini-bot';
@@ -170,7 +173,7 @@ export async function createQuoteAndNotifyAdmin(
   store.quotes.unshift(quote);
   await saveQuotesStore(env, store);
 
-  if (env.ADMIN_PHONE) {
+  if (getAuthorizedAdminPhones(env).length > 0) {
     const sugeridoTxt = quote.estimado_cop
       ? `${formatCOP(quote.estimado_cop)}${quote.estimado_rango ? ` (${quote.estimado_rango})` : ''}`
       : quote.estimado_rango || 'Pendiente de tu valoración';
@@ -190,12 +193,12 @@ export async function createQuoteAndNotifyAdmin(
         : '') +
       `💰 *PRECIO ${code} 85000*  (o escribe el valor que consideres + nota opcional)\n` +
       `❌ *RECHAZAR ${code} motivo*\n` +
-      `📲 Panel: ${env.DASHBOARD_URL || 'https://spa-superlook.vercel.app'}/?admin=1`;
+      `📲 Panel: ${env.DASHBOARD_URL || 'https://spa-superlook.vercel.app'}/panel-mama`;
 
     if (quote.media_id) {
-      await sendWhatsAppImageById(env, env.ADMIN_PHONE, quote.media_id, caption);
+      await notifyAdminPhonesImageById(env, quote.media_id, caption);
     } else {
-      await sendWhatsAppText(env, env.ADMIN_PHONE, caption);
+      await notifyAdminPhonesText(env, caption);
     }
   }
 
@@ -436,11 +439,11 @@ export async function handleAdminWhatsAppQuoteCommand(
   fromPhone: string,
   incomingText: string
 ): Promise<boolean> {
-  const adminClean = normalizeWhatsAppPhone(env.ADMIN_PHONE || '');
   const senderClean = normalizeWhatsAppPhone(fromPhone);
-  if (!adminClean || senderClean !== adminClean) {
+  if (!isAuthorizedAdminPhone(env, senderClean)) {
     return false;
   }
+  const adminClean = senderClean;
 
   const cmd = parseAdminQuoteCommand(incomingText);
   if (!cmd) {

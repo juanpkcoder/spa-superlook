@@ -7,12 +7,18 @@ export interface Env {
   // Variables públicas en [vars] (wrangler.toml) / Vercel Environment
   DASHBOARD_URL: string;
   ADMIN_PHONE: string;
+  ADMIN_PHONES?: string;
   WOMPI_BASE_URL: string;
 
   // Soporte dual Cloudflare D1 / Supabase PostgreSQL (en Vercel)
   SUPABASE_URL?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
   CRON_SECRET?: string;
+
+  // Integración bidireccional con Notion / Notion Calendar
+  NOTION_TOKEN?: string;
+  NOTION_DATABASE_ID?: string;
+  NOTION_WEBHOOK_SECRET?: string;
 
   // Variables secretas (.dev.vars / wrangler secret / Vercel Env)
   ADMIN_DASHBOARD_SECRET: string;
@@ -30,11 +36,31 @@ export interface Env {
 }
 
 export type EstadoCita =
+  | 'PENDIENTE_APROBACION'
   | 'PENDIENTE_PAGO'
   | 'CONFIRMADA'
   | 'CANCELADA'
+  | 'RECHAZADA'
   | 'REEMBOLSO_MANUAL_PENDIENTE'
   | 'REEMBOLSADA';
+
+export const CASH_PENDING_TX_MARKER = 'SOLICITUD_EFECTIVO_PENDIENTE';
+export const CASH_APPROVAL_HOLD_MINUTES = 120;
+export const ONLINE_PAYMENT_HOLD_MINUTES = 20;
+
+export function isPendingCashApprovalCita(cita: {
+  estado?: string | null;
+  metodo_pago?: string | null;
+  wompi_transaction_id?: string | null;
+}): boolean {
+  if (cita.estado === 'PENDIENTE_APROBACION') return true;
+  if (cita.estado === 'PENDIENTE_PAGO') {
+    const metodo = String(cita.metodo_pago || '').toUpperCase();
+    const tx = String(cita.wompi_transaction_id || '').toUpperCase();
+    return metodo === 'EFECTIVO_PENDIENTE' || tx === CASH_PENDING_TX_MARKER;
+  }
+  return false;
+}
 
 export interface ServicioRow {
   id: number;

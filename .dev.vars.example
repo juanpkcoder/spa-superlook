@@ -24,3 +24,11 @@ WOMPI_PUBLIC_KEY=
 WOMPI_PRIVATE_KEY=
 WOMPI_EVENTS_SECRET=
 WOMPI_INTEGRITY_SECRET=
+
+# 6. Teléfonos administrativos adicionales autorizados (opcional, separados por coma: ej. corporativo + personal)
+ADMIN_PHONES=
+
+# 7. Integración bidireccional con Notion / Notion Calendar (Agenda de Mamá)
+NOTION_TOKEN=
+NOTION_DATABASE_ID=
+NOTION_WEBHOOK_SECRET=

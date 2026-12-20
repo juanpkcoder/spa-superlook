@@ -1,19 +1,20 @@
-import { Hono } from 'hono';
+import { Hono, Context } from 'hono';
 import {
+  CASH_APPROVAL_HOLD_MINUTES,
   CitaConServicioRow,
-  CitaRow,
   Env,
   formatCOP,
+  isPendingCashApprovalCita,
   MODALIDAD_ATENCION_RESERVA,
   NOMBRE_OFICIAL_NEGOCIO,
+  ONLINE_PAYMENT_HOLD_MINUTES,
   ServicioRow,
   TEXTO_LEGAL_RETENCION_20,
 } from '../types';
 import { createWompiPaymentLink } from '../services/wompi';
 import { createBoldPaymentLink } from '../services/bold';
-import { sendWhatsAppText } from '../services/whatsapp';
+import { notifyAdminPhonesText, sendWhatsAppText } from '../services/whatsapp';
 import {
-  calcularBloquesDisponibles,
   ChatTurn,
   handleWebChatMessage,
   parseChatSession,
@@ -21,9 +22,30 @@ import {
 import {
   createQuoteAndNotifyAdmin,
   listQuotes,
-  QUOTES_STORAGE_KEY,
   resolveQuoteAndNotifyClient,
 } from '../services/quotes';
+import {
+  computeAvailableSlotsFromBusy,
+  fetchBusyBlocksForDate,
+  findBookingConflict,
+  formatBogotaDateTimeReadable,
+  getTodayBogotaYmd,
+} from '../services/availability';
+import {
+  createCashApprovalRequest,
+  dispatchCashRequestNotifications,
+  resolveCashApprovalRequest,
+} from '../services/cash-requests';
+import {
+  clearNotionConfigInDb,
+  ensureNotionDatabaseSchema,
+  extractNotionDatabaseId,
+  getNotionConnectionStatus,
+  resolveNotionConfig,
+  saveNotionConfigInDb,
+  syncCitaToNotion,
+  syncNotionBidirectional,
+} from '../services/notion';
 import {
   buildClientCitaUrl,
   checkRateLimit,
@@ -32,11 +54,39 @@ import {
   getDashboardSigningSecret,
   isValidAdminRequest,
   timingSafeEqualStr,
+  verifyAdminActionToken,
   verifyCitaAccessToken,
 } from '../services/security';
 import { ChatSesionRow } from '../types';
 
 export const apiRoutes = new Hono<{ Bindings: Env }>();
+
+function runWaitUntilOrAwait(
+  c: Context<{ Bindings: Env }>,
+  task: Promise<unknown>,
+  maxInlineWaitMs = 2800
+): Promise<void> {
+  try {
+    if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+      c.executionCtx.waitUntil(task.catch((err) => console.error('Background task error:', err)));
+      return Promise.resolve();
+    }
+  } catch {
+    // Vercel Edge / Node fallback sin executionCtx
+  }
+  return Promise.race([
+    task.then(() => undefined).catch((err) => console.error('Inline task error:', err)),
+    new Promise<void>((resolve) => setTimeout(resolve, maxInlineWaitMs)),
+  ]);
+}
+
+function escapeHtmlBasic(str: string): string {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
 
 // ============================================================================
 // 1. AUTENTICACIÓN ADMINISTRATIVA (PARA MAMÁ / ADMIN)
@@ -282,49 +332,42 @@ apiRoutes.post('/cotizaciones', async (c) => {
 
 /**
  * GET /api/disponibilidad?fecha=YYYY-MM-DD&servicio_id=1
- * Filtra bloques ocupados en `citas` donde el estado sea `CONFIRMADA`
- * o `PENDIENTE_PAGO` creada hace menos de 20 minutos.
- * No expone datos personales de las clientas.
+ * Optimizado: realiza como máximo 1 consulta paralela a `citas` (sin duplicados),
+ * filtra horas pasadas de hoy en Colombia, respeta bloqueos de 20m (online) y 2h (efectivo),
+ * y sincroniza en segundo plano citas manuales agregadas en Notion.
  */
 apiRoutes.get('/disponibilidad', async (c) => {
-  const fecha = c.req.query('fecha') || new Date().toISOString().slice(0, 10);
+  const fecha = (c.req.query('fecha') || getTodayBogotaYmd()).trim();
   const servicioIdParam = c.req.query('servicio_id');
-  const cutoff20MinAgo = new Date(Date.now() - 20 * 60 * 1000).toISOString();
 
-  const dayStart = `${fecha}T00:00:00.000Z`;
-  const dayEnd = `${fecha}T23:59:59.999Z`;
+  // Sincronización pasiva con Notion (máx. cada 90s) para reflejar citas manuales de Mamá sin frenar la respuesta
+  runWaitUntilOrAwait(
+    c,
+    syncNotionBidirectional(c.env, { minIntervalMs: 90_000, includePush: false }),
+    450
+  ).catch(() => {});
 
-  const { results: bloquesOcupados } = await c.env.DB.prepare(
-    `SELECT fecha_hora_inicio, fecha_hora_fin, estado
-     FROM citas
-     WHERE fecha_hora_inicio <= ?1
-       AND fecha_hora_fin >= ?2
-       AND (
-         estado = 'CONFIRMADA'
-         OR (estado = 'PENDIENTE_PAGO' AND created_at > ?3)
-       )
-     ORDER BY fecha_hora_inicio ASC`
-  )
-    .bind(dayEnd, dayStart, cutoff20MinAgo)
-    .all<Pick<CitaRow, 'fecha_hora_inicio' | 'fecha_hora_fin' | 'estado'>>();
+  const [bloquesOcupados, srv] = await Promise.all([
+    fetchBusyBlocksForDate(c.env.DB, fecha),
+    servicioIdParam
+      ? c.env.DB.prepare('SELECT duracion_minutos FROM servicios WHERE id = ?1 AND activo = 1')
+          .bind(Number(servicioIdParam))
+          .first<Pick<ServicioRow, 'duracion_minutos'>>()
+      : Promise.resolve(null),
+  ]);
 
-  let duracionMinutos = 60;
-  if (servicioIdParam) {
-    const srv = await c.env.DB.prepare(
-      'SELECT duracion_minutos FROM servicios WHERE id = ?1 AND activo = 1'
-    )
-      .bind(Number(servicioIdParam))
-      .first<Pick<ServicioRow, 'duracion_minutos'>>();
-    if (srv?.duracion_minutos) {
-      duracionMinutos = srv.duracion_minutos;
-    }
-  }
-
-  const horariosDisponibles = await calcularBloquesDisponibles(
-    c.env.DB,
+  const duracionMinutos = srv?.duracion_minutos || 60;
+  const horariosDisponibles = computeAvailableSlotsFromBusy(
     fecha,
-    duracionMinutos
+    duracionMinutos,
+    bloquesOcupados
   );
+
+  // Exponer únicamente intervalos ocupados sin datos personales para permitir cálculo instantáneo en frontend
+  const busyClean = bloquesOcupados.map((b) => ({
+    fecha_hora_inicio: b.fecha_hora_inicio,
+    fecha_hora_fin: b.fecha_hora_fin,
+  }));
 
   return c.json({
     ok: true,
@@ -332,18 +375,19 @@ apiRoutes.get('/disponibilidad', async (c) => {
     modalidad: MODALIDAD_ATENCION_RESERVA,
     fecha,
     duracion_minutos: duracionMinutos,
-    ventana_bloqueo_pendiente_minutos: 20,
-    bloques_ocupados: bloquesOcupados || [],
+    ventana_bloqueo_pendiente_minutos: ONLINE_PAYMENT_HOLD_MINUTES,
+    ventana_bloqueo_efectivo_minutos: CASH_APPROVAL_HOLD_MINUTES,
+    bloques_ocupados: busyClean,
     horarios_disponibles: horariosDisponibles,
   });
 });
 
 /**
  * POST /api/reservas
- * Verifica solapamiento de horarios justo antes de insertar en D1,
- * crea la cita como PENDIENTE_PAGO, calcula monto_reembolso_80 = Math.round(precio * 0.80),
- * genera el payment link en Wompi con referencia única y devuelve el link privado firmado
- * (?cita=UUID&token=HMAC) junto con el texto legal obligatorio de retención del 20%.
+ * Soporta dos flujos directos desde la página web:
+ * 1. Pago en línea (BOLD / WOMPI): genera link oficial inmediato para redirigir directo desde la web.
+ * 2. Solicitud de pago en EFECTIVO: aparta temporalmente 2h en estado PENDIENTE_APROBACION y avisa
+ *    a Mamá por WhatsApp (personal + corporativo) y Notion para que acepte o rechace.
  */
 apiRoutes.post('/reservas', async (c) => {
   const ip = getClientIp(c);
@@ -376,6 +420,7 @@ apiRoutes.post('/reservas', async (c) => {
   const clienteTelefono = (body.cliente_telefono || '').replace(/\D/g, '');
   const servicioId = Number(body.servicio_id);
   const fechaHoraInicioRaw = (body.fecha_hora_inicio || '').trim();
+  const metodoSolicitado = (body.metodo_pago || 'BOLD').trim().toUpperCase();
 
   if (!clienteNombre || !clienteTelefono || !servicioId || !fechaHoraInicioRaw) {
     return c.json(
@@ -406,35 +451,97 @@ apiRoutes.post('/reservas', async (c) => {
     );
   }
 
+  if (startDate.getTime() < Date.now() - 5 * 60 * 1000) {
+    return c.json(
+      { ok: false, error: 'La hora seleccionada ya pasó. Por favor elige un horario futuro.' },
+      400
+    );
+  }
+
   const endDate = new Date(startDate.getTime() + servicio.duracion_minutos * 60 * 1000);
   const fechaHoraInicio = startDate.toISOString();
   const fechaHoraFin = endDate.toISOString();
-  const cutoff20MinAgo = new Date(Date.now() - 20 * 60 * 1000).toISOString();
 
-  // REQUISITO 3D: Verificar solapamiento de horarios justo antes de insertar en D1
-  const conflicto = await c.env.DB.prepare(
-    `SELECT id, estado FROM citas
-     WHERE fecha_hora_inicio < ?1
-       AND fecha_hora_fin > ?2
-       AND (
-         estado = 'CONFIRMADA'
-         OR (estado = 'PENDIENTE_PAGO' AND created_at > ?3)
-       )
-     LIMIT 1`
-  )
-    .bind(fechaHoraFin, fechaHoraInicio, cutoff20MinAgo)
-    .first<Pick<CitaRow, 'id' | 'estado'>>();
+  // Verificar solapamiento de horarios contra citas confirmadas, pagos en curso (20m) y efectivo por aprobar (2h)
+  const conflicto = await findBookingConflict(c.env.DB, fechaHoraInicio, fechaHoraFin);
 
   if (conflicto) {
     return c.json(
       {
         ok: false,
-        error: 'El bloque horario seleccionado ya se encuentra ocupado o en proceso de pago.',
+        error: 'El bloque horario seleccionado ya se encuentra ocupado o reservado temporalmente.',
       },
       409
     );
   }
 
+  // --------------------------------------------------------------------------
+  // FLUJO A: SOLICITUD DE PAGO EN EFECTIVO (SUJETO A APROBACIÓN DE MAMÁ)
+  // --------------------------------------------------------------------------
+  if (metodoSolicitado === 'EFECTIVO') {
+    const cashReq = await createCashApprovalRequest(c.env, {
+      clienteNombre,
+      clienteTelefono,
+      servicio,
+      fechaHoraInicioIso: fechaHoraInicio,
+      fechaHoraFinIso: fechaHoraFin,
+    });
+
+    await runWaitUntilOrAwait(
+      c,
+      dispatchCashRequestNotifications(c.env, {
+        citaId: cashReq.citaId,
+        code: cashReq.code,
+        clienteNombre,
+        clienteTelefono,
+        servicio,
+        fechaHoraInicioIso: fechaHoraInicio,
+        fechaHoraFinIso: fechaHoraFin,
+        montoTotal: cashReq.montoTotal,
+        montoReembolso80: cashReq.montoReembolso80,
+        createdAt: cashReq.createdAt,
+        citaManageUrl: cashReq.citaManageUrl,
+        decisionUrl: cashReq.decisionUrl,
+      }),
+      3000
+    );
+
+    return c.json(
+      {
+        ok: true,
+        negocio: NOMBRE_OFICIAL_NEGOCIO,
+        gateway: 'EFECTIVO',
+        requiere_aprobacion: true,
+        codigo_solicitud: cashReq.code,
+        cita: {
+          id: cashReq.citaId,
+          cliente_nombre: clienteNombre,
+          cliente_telefono: clienteTelefono,
+          servicio_id: servicio.id,
+          servicio_categoria: servicio.categoria || 'General',
+          servicio_nombre: servicio.nombre,
+          fecha_hora_inicio: fechaHoraInicio,
+          fecha_hora_fin: fechaHoraFin,
+          estado: 'PENDIENTE_APROBACION',
+          metodo_pago: 'EFECTIVO',
+          monto_total: cashReq.montoTotal,
+          monto_retencion_20: cashReq.montoRetencion20,
+          monto_reembolso_80: cashReq.montoReembolso80,
+          wompi_reference: cashReq.code,
+          created_at: cashReq.createdAt,
+        },
+        cita_access_token: cashReq.citaAccessToken,
+        cita_manage_url: cashReq.citaManageUrl,
+        mensaje:
+          `¡Solicitud ${cashReq.code} enviada! Apartamos temporalmente tu turno mientras nuestra especialista revisa y aprueba tu pago en efectivo. Te confirmaremos por WhatsApp en breve.`,
+      },
+      201
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // FLUJO B: PAGO EN LÍNEA DIRECTO (BOLD / WOMPI) CON REDIRECCIÓN INMEDIATA
+  // --------------------------------------------------------------------------
   const citaId = crypto.randomUUID();
   const precio = servicio.precio_cop;
   const montoReembolso80 = Math.round(precio * 0.80);
@@ -471,21 +578,21 @@ apiRoutes.post('/reservas', async (c) => {
       precio,
       montoReembolso80,
       wompiReference,
-      body.metodo_pago || 'WOMPI',
+      metodoSolicitado === 'WOMPI' ? 'WOMPI' : 'BOLD',
       createdAt
     )
     .run();
 
-  // REQUISITO 3C: Construir URL con token HMAC exclusivo para que la clienta solo vea/cancele su cita
   const { token: citaAccessToken, url: citaManageUrl } = await buildClientCitaUrl(c.env, citaId);
 
   const preferredGateway =
-    (body.metodo_pago || '').toUpperCase() === 'BOLD' ||
-    Boolean(c.env.BOLD_IDENTITY_KEY)
-      ? (body.metodo_pago || '').toUpperCase() === 'WOMPI' && Boolean(c.env.WOMPI_PUBLIC_KEY)
+    metodoSolicitado === 'WOMPI'
+      ? Boolean(c.env.WOMPI_PUBLIC_KEY) || !Boolean(c.env.BOLD_IDENTITY_KEY)
         ? 'WOMPI'
         : 'BOLD'
-      : 'WOMPI';
+      : Boolean(c.env.BOLD_IDENTITY_KEY) || !Boolean(c.env.WOMPI_PUBLIC_KEY)
+        ? 'BOLD'
+        : 'WOMPI';
 
   const payment =
     preferredGateway === 'BOLD'
@@ -509,7 +616,7 @@ apiRoutes.post('/reservas', async (c) => {
   const finalReference = payment.reference || wompiReference;
 
   // Si Bold generó su propio ID de link (LNK_...), sincronizarlo en la cita para que el Webhook haga match exacto
-  if (finalReference !== wompiReference || preferredGateway !== (body.metodo_pago || 'WOMPI')) {
+  if (finalReference !== wompiReference || preferredGateway !== metodoSolicitado) {
     await c.env.DB.prepare(
       `UPDATE citas SET wompi_reference = ?1, metodo_pago = ?2 WHERE id = ?3`
     )
@@ -517,24 +624,53 @@ apiRoutes.post('/reservas', async (c) => {
       .run();
   }
 
-  // Enviar por WhatsApp el link de pago automático y el ticket privado de la clienta
+  // Enviar respaldo del ticket por WhatsApp y reflejar en Notion sin retrasar la redirección web a la pasarela
+  const fechaLegible = formatBogotaDateTimeReadable(fechaHoraInicio);
   const pendingMsg =
-    `🎟️ *${NOMBRE_OFICIAL_NEGOCIO} - Tu Ticket de Reserva está listo*\n\n` +
+    `🎟️ *${NOMBRE_OFICIAL_NEGOCIO} - Tu Ticket de Reserva*\n\n` +
     `Hola *${clienteNombre}*, bloqueamos tu turno por *20 minutos*:\n` +
     `• *Servicio:* ${servicio.nombre}\n` +
-    `• *Fecha/Hora:* ${fechaHoraInicio}\n` +
+    `• *Fecha/Hora:* ${fechaLegible}\n` +
     `• *Total a pagar (100%):* ${formatCOP(precio)}\n\n` +
-    `💳 *Paga aquí de forma segura (${preferredGateway}):*\n${payment.paymentUrl}\n\n` +
+    `💳 *Enlace de respaldo para pagar en ${preferredGateway} (si saliste de la página):*\n${payment.paymentUrl}\n\n` +
     `🔒 *Consulta o gestiona tu ticket privado:*\n${citaManageUrl}\n\n` +
     `📌 ${TEXTO_LEGAL_RETENCION_20} (Reembolso 80%: ${formatCOP(montoReembolso80)}).`;
 
-  sendWhatsAppText(c.env, clienteTelefono, pendingMsg).catch(() => {});
+  const citaNotionObj: CitaConServicioRow = {
+    id: citaId,
+    cliente_nombre: clienteNombre,
+    cliente_telefono: clienteTelefono,
+    servicio_id: servicio.id,
+    servicio_nombre: servicio.nombre,
+    servicio_categoria: servicio.categoria,
+    fecha_hora_inicio: fechaHoraInicio,
+    fecha_hora_fin: fechaHoraFin,
+    estado: 'PENDIENTE_PAGO',
+    monto_total: precio,
+    monto_reembolso_80: montoReembolso80,
+    wompi_reference: finalReference,
+    wompi_transaction_id: null,
+    metodo_pago: preferredGateway,
+    recordatorio_24h: 0,
+    recordatorio_2h: 0,
+    created_at: createdAt,
+  };
+
+  await runWaitUntilOrAwait(
+    c,
+    Promise.allSettled([
+      sendWhatsAppText(c.env, clienteTelefono, pendingMsg),
+      syncCitaToNotion(c.env, citaNotionObj, 'Web'),
+    ]),
+    1200
+  );
 
   return c.json(
     {
       ok: true,
       negocio: NOMBRE_OFICIAL_NEGOCIO,
       gateway: preferredGateway,
+      requiere_aprobacion: false,
       cita: {
         id: citaId,
         cliente_nombre: clienteNombre,
@@ -545,6 +681,7 @@ apiRoutes.post('/reservas', async (c) => {
         fecha_hora_inicio: fechaHoraInicio,
         fecha_hora_fin: fechaHoraFin,
         estado: 'PENDIENTE_PAGO',
+        metodo_pago: preferredGateway,
         monto_total: precio,
         monto_retencion_20: montoRetencion20,
         monto_reembolso_80: montoReembolso80,
@@ -560,6 +697,157 @@ apiRoutes.post('/reservas', async (c) => {
     },
     201
   );
+});
+
+// ============================================================================
+// 2B. DECISIÓN RÁPIDA EN 1 TOQUE PARA MAMÁ (SOLICITUDES DE PAGO EN EFECTIVO)
+// ============================================================================
+
+/**
+ * GET /api/efectivo/:id/decidir?token=HMAC
+ * Muestra una tarjeta limpia con botones POST (protegido contra link previews de WhatsApp)
+ * para que Mamá acepte o rechace un pago en efectivo sin abrir el Dashboard.
+ */
+apiRoutes.get('/efectivo/:id/decidir', async (c) => {
+  const citaId = c.req.param('id');
+  const token = c.req.query('token') || '';
+  const valid = await verifyAdminActionToken(citaId, token, c.env);
+
+  if (!valid) {
+    return c.html(
+      `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Enlace inválido</title></head><body style="font-family:sans-serif;padding:2rem;text-align:center;background:#f9fafc;"><h2>🔒 Enlace no autorizado o expirado</h2><p>Usa el enlace enviado a tu WhatsApp o entra al Panel de Mamá.</p></body></html>`,
+      401
+    );
+  }
+
+  const cita = await c.env.DB.prepare(
+    `SELECT c.*, s.nombre AS servicio_nombre
+     FROM citas c
+     LEFT JOIN servicios s ON s.id = c.servicio_id
+     WHERE c.id = ?1`
+  )
+    .bind(citaId)
+    .first<CitaConServicioRow>();
+
+  if (!cita) {
+    return c.html(
+      `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>No encontrada</title></head><body style="font-family:sans-serif;padding:2rem;text-align:center;"><h2>Cita no encontrada</h2></body></html>`,
+      404
+    );
+  }
+
+  const isPending = isPendingCashApprovalCita(cita);
+  const srv = escapeHtmlBasic(cita.servicio_nombre || `Servicio #${cita.servicio_id}`);
+  const fecha = escapeHtmlBasic(formatBogotaDateTimeReadable(cita.fecha_hora_inicio));
+  const code = escapeHtmlBasic(cita.wompi_reference || cita.id.slice(0, 8));
+  const safeToken = escapeHtmlBasic(token);
+
+  return c.html(`<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Autorizar Pago en Efectivo · ${NOMBRE_OFICIAL_NEGOCIO}</title>
+  <style>
+    body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#fef5f9;margin:0;padding:1.25rem;color:#181d26;}
+    .box{max-width:460px;margin:1.5rem auto;background:#fff;border-radius:20px;padding:1.5rem;box-shadow:0 16px 40px rgba(24,29,38,.1);border-top:4px solid #d85c93;}
+    h2{margin:0 0 .4rem;font-size:1.35rem;color:#9e3363;}
+    .meta{background:#f9fafc;border:1px solid #e2e7f0;border-radius:12px;padding:.9rem;margin:1rem 0;font-size:.92rem;line-height:1.6;}
+    .btn{display:block;width:100%;padding:.9rem;border:none;border-radius:12px;font-size:1rem;font-weight:700;cursor:pointer;margin-top:.65rem;}
+    .btn-ok{background:#157347;color:#fff;}
+    .btn-no{background:#b42318;color:#fff;}
+    input{width:100%;box-sizing:border-box;padding:.75rem;border:1.5px solid #e2e7f0;border-radius:10px;font-size:.95rem;margin-top:.5rem;}
+    .status{padding:.75rem;border-radius:10px;background:#e1f4fd;color:#164f6e;font-weight:700;text-align:center;}
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h2>💵 Solicitud Pago en Efectivo (${code})</h2>
+    <p style="margin:0;color:#667085;font-size:.86rem;">Autorización rápida · ${NOMBRE_OFICIAL_NEGOCIO}</p>
+    <div class="meta">
+      <div><strong>👤 Clienta:</strong> ${escapeHtmlBasic(cita.cliente_nombre)}</div>
+      <div><strong>📱 WhatsApp:</strong> ${escapeHtmlBasic(cita.cliente_telefono)}</div>
+      <div><strong>💇‍♀️ Servicio:</strong> ${srv}</div>
+      <div><strong>🗓️ Fecha/Hora:</strong> ${fecha}</div>
+      <div><strong>💵 Valor en efectivo:</strong> ${escapeHtmlBasic(formatCOP(cita.monto_total))}</div>
+      <div><strong>📌 Estado actual:</strong> ${escapeHtmlBasic(isPending ? 'Pendiente de tu aprobación' : cita.estado)}</div>
+    </div>
+    ${
+      isPending
+        ? `
+          <form method="POST" action="/api/efectivo/${encodeURIComponent(cita.id)}/decidir">
+            <input type="hidden" name="token" value="${safeToken}" />
+            <input type="hidden" name="decision" value="APROBAR" />
+            <button type="submit" class="btn btn-ok">✅ Aceptar Pago en Efectivo y Confirmar Cita</button>
+          </form>
+          <form method="POST" action="/api/efectivo/${encodeURIComponent(cita.id)}/decidir" style="margin-top:.75rem;">
+            <input type="hidden" name="token" value="${safeToken}" />
+            <input type="hidden" name="decision" value="RECHAZAR" />
+            <input type="text" name="motivo" placeholder="Motivo opcional si rechazas (ej: solo con pago anticipado)" />
+            <button type="submit" class="btn btn-no">❌ Rechazar y Liberar Horario</button>
+          </form>
+        `
+        : `<div class="status">Esta solicitud ya fue procesada (${escapeHtmlBasic(cita.estado)}).</div>`
+    }
+  </div>
+</body>
+</html>`);
+});
+
+/**
+ * POST /api/efectivo/:id/decidir
+ * Ejecuta la aprobación o rechazo desde el enlace rápido firmado de WhatsApp.
+ */
+apiRoutes.post('/efectivo/:id/decidir', async (c) => {
+  const citaId = c.req.param('id');
+  const form = await c.req.parseBody();
+  const token = String(form.token || c.req.query('token') || '');
+  const decisionRaw = String(form.decision || '').toUpperCase();
+  const motivo = String(form.motivo || '').trim();
+
+  const valid = await verifyAdminActionToken(citaId, token, c.env);
+  if (!valid) {
+    return c.html('<h2>🔒 Enlace no autorizado</h2>', 401);
+  }
+
+  const decision: 'APROBAR' | 'RECHAZAR' = decisionRaw === 'RECHAZAR' ? 'RECHAZAR' : 'APROBAR';
+  const result = await resolveCashApprovalRequest(c.env, {
+    citaIdOrCode: citaId,
+    decision,
+    motivo: motivo || undefined,
+    decidedVia: 'LINK_RAPIDO',
+  });
+
+  const okTitle =
+    decision === 'APROBAR'
+      ? '✅ ¡Cita en Efectivo Aceptada y Confirmada!'
+      : '❌ Solicitud Rechazada y Horario Liberado';
+  const msg = result.ok
+    ? decision === 'APROBAR'
+      ? `Ya avisamos por WhatsApp a ${result.cita?.cliente_nombre || 'la clienta'} y actualizamos tu agenda en Notion.`
+      : `El horario quedó libre nuevamente, avisamos amablemente a ${result.cita?.cliente_nombre || 'la clienta'} y actualizamos Notion.`
+    : result.error || 'No se pudo procesar la solicitud.';
+
+  return c.html(`<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Resultado · ${NOMBRE_OFICIAL_NEGOCIO}</title>
+  <style>
+    body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#fef5f9;margin:0;padding:1.5rem;color:#181d26;}
+    .box{max-width:440px;margin:2rem auto;background:#fff;border-radius:20px;padding:1.6rem;text-align:center;box-shadow:0 16px 40px rgba(24,29,38,.1);}
+    a{display:inline-block;margin-top:1rem;padding:.7rem 1.2rem;border-radius:10px;background:#9e3363;color:#fff;text-decoration:none;font-weight:700;}
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h2>${escapeHtmlBasic(result.ok ? okTitle : '⚠️ Atención')}</h2>
+    <p style="color:#344054;line-height:1.5;">${escapeHtmlBasic(msg)}</p>
+    <a href="/panel-mama">Abrir Panel Privado de Mamá</a>
+  </div>
+</body>
+</html>`);
 });
 
 // ============================================================================
@@ -603,12 +891,15 @@ apiRoutes.get('/citas/:id', async (c) => {
 
   const montoReembolso80 = cita.monto_reembolso_80 || Math.round(cita.monto_total * 0.80);
   const montoRetencion20 = cita.monto_total - montoReembolso80;
+  const esSolicitudEfectivo = isPendingCashApprovalCita(cita);
 
   return c.json({
     ok: true,
     negocio: NOMBRE_OFICIAL_NEGOCIO,
     cita: {
       ...cita,
+      estado: esSolicitudEfectivo ? 'PENDIENTE_APROBACION' : cita.estado,
+      es_solicitud_efectivo: esSolicitudEfectivo,
       monto_retencion_20: montoRetencion20,
       monto_reembolso_80: montoReembolso80,
     },
@@ -664,7 +955,8 @@ apiRoutes.post('/citas/:id/cancelar', async (c) => {
   if (
     cita.estado === 'REEMBOLSO_MANUAL_PENDIENTE' ||
     cita.estado === 'REEMBOLSADA' ||
-    cita.estado === 'CANCELADA'
+    cita.estado === 'CANCELADA' ||
+    cita.estado === 'RECHAZADA'
   ) {
     return c.json(
       { ok: false, error: `La cita ya se encuentra en estado ${cita.estado}.` },
@@ -675,51 +967,68 @@ apiRoutes.post('/citas/:id/cancelar', async (c) => {
   const montoReembolso80 = cita.monto_reembolso_80 || Math.round(cita.monto_total * 0.80);
   const montoRetencion20 = cita.monto_total - montoReembolso80;
   const origenCancelacion = isAdmin ? 'Administración Spa Superlook' : 'Clienta';
+  const servicioNombre = cita.servicio_nombre || `Servicio #${cita.servicio_id}`;
+  const fechaLegible = formatBogotaDateTimeReadable(cita.fecha_hora_inicio);
+
+  // Solo pasar a REEMBOLSO_MANUAL_PENDIENTE si la cita YA fue pagada (CONFIRMADA y no efectivo pendiente de cobro al asistir)
+  const isCashUnpaidAtSalon =
+    String(cita.wompi_transaction_id || '').startsWith('EFECTIVO_APROBADO') ||
+    String(cita.wompi_transaction_id || '') === 'NOTION-MANUAL';
+  const requiereReembolso = cita.estado === 'CONFIRMADA' && !isCashUnpaidAtSalon;
+  const nuevoEstado = requiereReembolso ? 'REEMBOLSO_MANUAL_PENDIENTE' : 'CANCELADA';
 
   await c.env.DB.prepare(
     `UPDATE citas
-     SET estado = 'REEMBOLSO_MANUAL_PENDIENTE',
-         monto_reembolso_80 = ?1
-     WHERE id = ?2`
+     SET estado = ?1,
+         monto_reembolso_80 = ?2
+     WHERE id = ?3`
   )
-    .bind(montoReembolso80, citaId)
+    .bind(nuevoEstado, montoReembolso80, citaId)
     .run();
 
-  const servicioNombre = cita.servicio_nombre || `Servicio #${cita.servicio_id}`;
+  const updatedCita: CitaConServicioRow = { ...cita, estado: nuevoEstado };
 
-  // Notificar por WhatsApp a ADMIN_PHONE (mamá) con el monto exacto a devolver (80%)
-  const adminMessage =
-    `⚠️ *[${NOMBRE_OFICIAL_NEGOCIO} - Cancelación de Cita / Reembolso 80% Pendiente]*\n` +
-    `• Cancelada por: ${origenCancelacion}\n` +
-    `• ID Cita: ${cita.id}\n` +
-    `• Clienta: ${cita.cliente_nombre} (${cita.cliente_telefono})\n` +
-    `• Servicio: ${servicioNombre}\n` +
-    `• Fecha cita: ${cita.fecha_hora_inicio}\n` +
-    `• Ref. Wompi: ${cita.wompi_reference || 'N/A'}\n` +
-    `• Valor del servicio (100%): ${formatCOP(cita.monto_total)}\n` +
-    `• Retención administrativa (20%): ${formatCOP(montoRetencion20)}\n` +
-    `• *MONTO EXACTO A REEMBOLSAR (80%): ${formatCOP(montoReembolso80)}*`;
+  const adminMessage = requiereReembolso
+    ? `⚠️ *[${NOMBRE_OFICIAL_NEGOCIO} - Cancelación de Cita / Reembolso 80% Pendiente]*\n` +
+      `• Cancelada por: ${origenCancelacion}\n` +
+      `• ID Cita: ${cita.id}\n` +
+      `• Clienta: ${cita.cliente_nombre} (${cita.cliente_telefono})\n` +
+      `• Servicio: ${servicioNombre}\n` +
+      `• Fecha cita: ${fechaLegible}\n` +
+      `• Ref.: ${cita.wompi_reference || 'N/A'}\n` +
+      `• Valor del servicio (100%): ${formatCOP(cita.monto_total)}\n` +
+      `• Retención administrativa (20%): ${formatCOP(montoRetencion20)}\n` +
+      `• *MONTO EXACTO A REEMBOLSAR (80%): ${formatCOP(montoReembolso80)}*`
+    : `ℹ️ *[${NOMBRE_OFICIAL_NEGOCIO} - Reserva Cancelada (Sin reembolso pendiente)]*\n` +
+      `• Cancelada por: ${origenCancelacion}\n` +
+      `• Clienta: ${cita.cliente_nombre} (${cita.cliente_telefono})\n` +
+      `• Servicio: ${servicioNombre}\n` +
+      `• Fecha cita: ${fechaLegible}\n` +
+      `• El bloque horario quedó libre automáticamente en agenda y Notion.`;
 
-  if (c.env.ADMIN_PHONE) {
-    await sendWhatsAppText(c.env, c.env.ADMIN_PHONE, adminMessage);
-  }
+  const clientMessage = requiereReembolso
+    ? `Hola *${cita.cliente_nombre}*, tu cita de *${servicioNombre}* (${fechaLegible}) en *${NOMBRE_OFICIAL_NEGOCIO}* ha sido cancelada.\n\n` +
+      `De acuerdo con nuestra política obligatoria de cancelación (retención del 20% equivalentes a ${formatCOP(montoRetencion20)} por gastos administrativos y reserva de agenda), hemos registrado tu reembolso del *80%* por un valor de *${formatCOP(montoReembolso80)}*.`
+    : `Hola *${cita.cliente_nombre}*, confirmamos que tu solicitud/reserva de *${servicioNombre}* (${fechaLegible}) en *${NOMBRE_OFICIAL_NEGOCIO}* ha sido cancelada y el horario quedó liberado. ¡Esperamos atenderte pronto! 🌸`;
 
-  // Notificar también a la clienta sobre su reembolso en trámite del 80%
-  const clientMessage =
-    `Hola *${cita.cliente_nombre}*, tu cita de *${servicioNombre}* (${cita.fecha_hora_inicio}) en *${NOMBRE_OFICIAL_NEGOCIO}* ha sido cancelada.\n\n` +
-    `De acuerdo con nuestra política obligatoria de cancelación (retención del 20% equivalentes a ${formatCOP(montoRetencion20)} por gastos administrativos y reserva de agenda), hemos registrado tu reembolso del *80%* por un valor de *${formatCOP(montoReembolso80)}*.`;
-
-  await sendWhatsAppText(c.env, cita.cliente_telefono, clientMessage);
+  await Promise.allSettled([
+    notifyAdminPhonesText(c.env, adminMessage),
+    cita.cliente_telefono && cita.cliente_telefono !== '0000000000'
+      ? sendWhatsAppText(c.env, cita.cliente_telefono, clientMessage)
+      : Promise.resolve(),
+    syncCitaToNotion(c.env, updatedCita),
+  ]);
 
   return c.json({
     ok: true,
     cita_id: cita.id,
-    nuevo_estado: 'REEMBOLSO_MANUAL_PENDIENTE',
+    nuevo_estado: nuevoEstado,
+    requiere_reembolso: requiereReembolso,
     cancelada_por: origenCancelacion,
     monto_total: cita.monto_total,
-    monto_retencion_20: montoRetencion20,
-    monto_reembolso_80: montoReembolso80,
-    admin_notificado: Boolean(c.env.ADMIN_PHONE),
+    monto_retencion_20: requiereReembolso ? montoRetencion20 : 0,
+    monto_reembolso_80: requiereReembolso ? montoReembolso80 : 0,
+    admin_notificado: Boolean(c.env.ADMIN_PHONE || c.env.ADMIN_PHONES),
     texto_legal_retencion_20: TEXTO_LEGAL_RETENCION_20,
   });
 });
@@ -752,8 +1061,11 @@ apiRoutes.get('/citas', async (c) => {
   const citasConLinks = await Promise.all(
     (results || []).map(async (cita) => {
       const { url } = await buildClientCitaUrl(c.env, cita.id);
+      const esSolicitudEfectivo = isPendingCashApprovalCita(cita);
       return {
         ...cita,
+        estado: esSolicitudEfectivo ? 'PENDIENTE_APROBACION' : cita.estado,
+        es_solicitud_efectivo: esSolicitudEfectivo,
         monto_retencion_20: cita.monto_total - cita.monto_reembolso_80,
         client_manage_url: url,
       };
@@ -891,6 +1203,30 @@ apiRoutes.post('/admin/citas', async (c) => {
 
   const { url: citaManageUrl } = await buildClientCitaUrl(c.env, citaId);
 
+  const citaNotionManual: CitaConServicioRow = {
+    id: citaId,
+    cliente_nombre: clienteNombre,
+    cliente_telefono: clienteTelefono,
+    servicio_id: servicio.id,
+    servicio_nombre: servicio.nombre,
+    servicio_categoria: servicio.categoria,
+    fecha_hora_inicio: fechaHoraInicio,
+    fecha_hora_fin: fechaHoraFin,
+    estado,
+    monto_total: montoTotal,
+    monto_reembolso_80: montoReembolso80,
+    wompi_reference: wompiReference,
+    wompi_transaction_id: txId,
+    metodo_pago: metodoPago,
+    recordatorio_24h: 0,
+    recordatorio_2h: 0,
+    created_at: createdAt,
+  };
+
+  const manualTasks: Array<Promise<unknown>> = [
+    syncCitaToNotion(c.env, citaNotionManual, 'Panel Mamá'),
+  ];
+
   if (body.notificar_whatsapp && clienteTelefono !== '0000000000') {
     const labelMetodo =
       metodoPago === 'EFECTIVO'
@@ -905,13 +1241,15 @@ apiRoutes.post('/admin/citas', async (c) => {
       `✅ *${NOMBRE_OFICIAL_NEGOCIO} - Reserva ${estado === 'CONFIRMADA' ? 'Confirmada' : 'Agendada'}*\n\n` +
       `Hola *${clienteNombre}*, registramos tu turno:\n` +
       `• *Servicio:* ${servicio.nombre}\n` +
-      `• *Fecha/Hora:* ${fechaHoraInicio}\n` +
+      `• *Fecha/Hora:* ${formatBogotaDateTimeReadable(fechaHoraInicio)}\n` +
       `• *Valor:* ${formatCOP(montoTotal)} (${labelMetodo})\n` +
       `• *Tu ticket privado:* ${citaManageUrl}\n\n` +
       `📌 ${TEXTO_LEGAL_RETENCION_20} (Reembolso 80%: ${formatCOP(montoReembolso80)}).`;
 
-    sendWhatsAppText(c.env, clienteTelefono, msg).catch(() => {});
+    manualTasks.push(sendWhatsAppText(c.env, clienteTelefono, msg));
   }
+
+  await runWaitUntilOrAwait(c, Promise.allSettled(manualTasks), 2500);
 
   return c.json(
     {
@@ -975,23 +1313,102 @@ apiRoutes.post('/citas/:id/confirmar-pago', async (c) => {
     .bind(metodoPago, refPago, citaId)
     .run();
 
+  const updatedConfirmCita: CitaConServicioRow = {
+    ...cita,
+    estado: 'CONFIRMADA',
+    metodo_pago: metodoPago,
+    wompi_transaction_id: refPago,
+  };
+
+  const confirmTasks: Array<Promise<unknown>> = [syncCitaToNotion(c.env, updatedConfirmCita)];
+
   if (cita.cliente_telefono && cita.cliente_telefono !== '0000000000') {
     const { url: citaManageUrl } = await buildClientCitaUrl(c.env, cita.id);
     const servicioNombre = cita.servicio_nombre || `Servicio #${cita.servicio_id}`;
-    sendWhatsAppText(
-      c.env,
-      cita.cliente_telefono,
-      `✅ *${NOMBRE_OFICIAL_NEGOCIO} - Pago Confirmado (${metodoPago})*\n` +
-        `Hola *${cita.cliente_nombre}*, tu cita de *${servicioNombre}* (${cita.fecha_hora_inicio}) por *${formatCOP(cita.monto_total)}* ya quedó confirmada.\n` +
-        `🎟️ Tu ticket privado: ${citaManageUrl}`
-    ).catch(() => {});
+    confirmTasks.push(
+      sendWhatsAppText(
+        c.env,
+        cita.cliente_telefono,
+        `✅ *${NOMBRE_OFICIAL_NEGOCIO} - Pago Confirmado (${metodoPago})*\n` +
+          `Hola *${cita.cliente_nombre}*, tu cita de *${servicioNombre}* (${formatBogotaDateTimeReadable(cita.fecha_hora_inicio)}) por *${formatCOP(cita.monto_total)}* ya quedó confirmada.\n` +
+          `🎟️ Tu ticket privado: ${citaManageUrl}`
+      )
+    );
   }
+
+  await runWaitUntilOrAwait(c, Promise.allSettled(confirmTasks), 2500);
 
   return c.json({
     ok: true,
     cita_id: citaId,
     nuevo_estado: 'CONFIRMADA',
     metodo_pago: metodoPago,
+  });
+});
+
+/**
+ * POST /api/citas/:id/aprobar-efectivo
+ * PROTEGIDO (Solo Admin): Aprueba una solicitud de pago en efectivo, notifica a la clienta y actualiza Notion.
+ */
+apiRoutes.post('/citas/:id/aprobar-efectivo', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  const citaId = c.req.param('id');
+  const res = await resolveCashApprovalRequest(c.env, {
+    citaIdOrCode: citaId,
+    decision: 'APROBAR',
+    decidedVia: 'PANEL',
+  });
+
+  if (!res.ok) {
+    return c.json({ ok: false, error: res.error || 'No se pudo aprobar la solicitud.' }, 400);
+  }
+
+  return c.json({
+    ok: true,
+    cita_id: citaId,
+    nuevo_estado: 'CONFIRMADA',
+    metodo_pago: 'EFECTIVO',
+  });
+});
+
+/**
+ * POST /api/citas/:id/rechazar-efectivo
+ * PROTEGIDO (Solo Admin): Rechaza una solicitud de pago en efectivo, libera el horario y notifica a la clienta.
+ */
+apiRoutes.post('/citas/:id/rechazar-efectivo', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  const citaId = c.req.param('id');
+  let motivo = '';
+  try {
+    const body = await c.req.json<{ motivo?: string }>();
+    motivo = (body?.motivo || '').trim();
+  } catch {
+    // Motivo opcional
+  }
+
+  const res = await resolveCashApprovalRequest(c.env, {
+    citaIdOrCode: citaId,
+    decision: 'RECHAZAR',
+    motivo: motivo || undefined,
+    decidedVia: 'PANEL',
+  });
+
+  if (!res.ok) {
+    return c.json({ ok: false, error: res.error || 'No se pudo rechazar la solicitud.' }, 400);
+  }
+
+  return c.json({
+    ok: true,
+    cita_id: citaId,
+    nuevo_estado: 'CANCELADA',
   });
 });
 
@@ -1025,11 +1442,14 @@ apiRoutes.post('/citas/:id/reembolsar', async (c) => {
     .run();
 
   const servicioNombre = cita.servicio_nombre || `Servicio #${cita.servicio_id}`;
-  await sendWhatsAppText(
-    c.env,
-    cita.cliente_telefono,
-    `✅ *${NOMBRE_OFICIAL_NEGOCIO} - Reembolso del 80% Procesado*\nHola *${cita.cliente_nombre}*, te confirmamos que hemos completado el reembolso del 80% (*${formatCOP(cita.monto_reembolso_80)}*) correspondiente a la cancelación de tu cita de *${servicioNombre}*.`
-  );
+  await Promise.allSettled([
+    sendWhatsAppText(
+      c.env,
+      cita.cliente_telefono,
+      `✅ *${NOMBRE_OFICIAL_NEGOCIO} - Reembolso del 80% Procesado*\nHola *${cita.cliente_nombre}*, te confirmamos que hemos completado el reembolso del 80% (*${formatCOP(cita.monto_reembolso_80)}*) correspondiente a la cancelación de tu cita de *${servicioNombre}*.`
+    ),
+    syncCitaToNotion(c.env, { ...cita, estado: 'REEMBOLSADA' }),
+  ]);
 
   return c.json({
     ok: true,
@@ -1221,10 +1641,8 @@ apiRoutes.get('/admin/chats', async (c) => {
   }
 
   const { results } = await c.env.DB.prepare(
-    'SELECT telefono, historial_json, updated_at FROM chat_sesiones WHERE telefono != ?1 ORDER BY updated_at DESC LIMIT 50'
-  )
-    .bind(QUOTES_STORAGE_KEY)
-    .all<ChatSesionRow>();
+    "SELECT telefono, historial_json, updated_at FROM chat_sesiones WHERE telefono NOT LIKE '__%' ORDER BY updated_at DESC LIMIT 50"
+  ).all<ChatSesionRow>();
 
   const chats = (results || []).map((row) => {
     const parsed = parseChatSession(row.historial_json);
@@ -1411,5 +1829,193 @@ apiRoutes.post('/admin/cotizaciones/:code/resolver', async (c) => {
   return c.json({
     ok: true,
     cotizacion: result.quote,
+  });
+});
+
+// ============================================================================
+// 7. INTEGRACIÓN BIDIRECCIONAL CON NOTION / NOTION CALENDAR (PANEL MAMÁ)
+// ============================================================================
+
+/**
+ * GET /api/admin/notion/status
+ * PROTEGIDO (Solo Admin): Devuelve el estado actual de conexión y sincronización con Notion.
+ */
+apiRoutes.get('/admin/notion/status', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  const status = await getNotionConnectionStatus(c.env);
+  return c.json({
+    ok: true,
+    ...status,
+  });
+});
+
+/**
+ * POST /api/admin/notion/connect
+ * PROTEGIDO (Solo Admin): Conecta directamente una cuenta/base de datos de Notion
+ * desde el Panel de Mamá (acepta URL completa o ID), crea automáticamente todas las columnas
+ * para Notion Calendar, guarda la conexión segura en Supabase y sincroniza de inmediato.
+ */
+apiRoutes.post('/admin/notion/connect', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  let body: { token?: string; database_input?: string };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ ok: false, error: 'Cuerpo JSON inválido' }, 400);
+  }
+
+  const currentCfg = await resolveNotionConfig(c.env);
+  const token = (body.token || '').trim() || currentCfg.token;
+  const rawDbInput = (body.database_input || '').trim();
+  const databaseId = rawDbInput ? extractNotionDatabaseId(rawDbInput) : currentCfg.databaseId;
+
+  if (!token) {
+    return c.json(
+      { ok: false, error: 'Ingresa el Token de Integración de Notion (empieza por ntn_ o secret_).' },
+      400
+    );
+  }
+
+  if (!databaseId || databaseId.replace(/-/g, '').length < 32) {
+    return c.json(
+      {
+        ok: false,
+        error:
+          'Pega el enlace completo o ID de 32 caracteres de tu base de datos de Notion ("Agenda Spa Superlook").',
+      },
+      400
+    );
+  }
+
+  // Validar conexión contra Notion API y crear automáticamente todas las columnas necesarias
+  const setup = await ensureNotionDatabaseSchema(c.env, { token, databaseId });
+  if (!setup.ok) {
+    return c.json(
+      { ok: false, error: setup.error || 'No se pudo conectar con esa base de datos de Notion.' },
+      502
+    );
+  }
+
+  await saveNotionConfigInDb(c.env.DB, token, databaseId);
+
+  const summary = await syncNotionBidirectional(c.env, {
+    minIntervalMs: 0,
+    includePush: true,
+  });
+
+  const status = await getNotionConnectionStatus(c.env);
+
+  return c.json({
+    ok: true,
+    database_title: setup.databaseTitle || 'Agenda Spa Superlook',
+    title_property: setup.titlePropName,
+    status,
+    summary,
+    mensaje:
+      '¡Notion conectado y configurado con éxito! Todas las columnas para Notion Calendar quedaron listas y tu agenda sincronizada.',
+  });
+});
+
+/**
+ * DELETE /api/admin/notion/connect
+ * PROTEGIDO (Solo Admin): Desconecta las credenciales de Notion guardadas desde el Panel de Mamá.
+ */
+apiRoutes.delete('/admin/notion/connect', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  await clearNotionConfigInDb(c.env.DB);
+  const status = await getNotionConnectionStatus(c.env);
+  return c.json({
+    ok: true,
+    status,
+    mensaje: 'Conexión de Notion eliminada del panel.',
+  });
+});
+
+/**
+ * POST /api/admin/notion/setup
+ * PROTEGIDO (Solo Admin): Verifica y crea automáticamente las columnas necesarias
+ * en la base de datos de Notion de Mamá para que funcione con Notion Calendar.
+ */
+apiRoutes.post('/admin/notion/setup', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  const cfg = await resolveNotionConfig(c.env);
+  if (cfg.source === 'none') {
+    return c.json(
+      {
+        ok: false,
+        error:
+          'Notion aún no está conectado. Pega tu token y enlace de Notion en la sección "Notion" del Panel de Mamá.',
+      },
+      400
+    );
+  }
+
+  const setup = await ensureNotionDatabaseSchema(c.env, cfg);
+  if (!setup.ok) {
+    return c.json({ ok: false, error: setup.error || 'No se pudo configurar Notion.' }, 502);
+  }
+
+  return c.json({
+    ok: true,
+    title_property: setup.titlePropName,
+    mensaje: 'Base de datos de Notion verificada y lista para Notion Calendar.',
+  });
+});
+
+/**
+ * POST /api/admin/notion/sync
+ * PROTEGIDO (Solo Admin): Sincronización bidireccional completa:
+ * - Trae citas que Mamá agregó o editó manualmente en Notion hacia Supabase (bloquea horarios).
+ * - Envía a Notion todas las citas recientes/futuras de Superlook.
+ */
+apiRoutes.post('/admin/notion/sync', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  const cfg = await resolveNotionConfig(c.env);
+  if (cfg.source === 'none') {
+    return c.json(
+      {
+        ok: false,
+        error:
+          'Notion aún no está conectado. Conéctalo primero desde la pestaña "🗓️ Notion" aquí mismo en el Panel de Mamá.',
+      },
+      400
+    );
+  }
+
+  const summary = await syncNotionBidirectional(c.env, {
+    minIntervalMs: 0,
+    includePush: true,
+  });
+
+  if (summary.error) {
+    return c.json({ ok: false, error: summary.error, summary }, 502);
+  }
+
+  const status = await getNotionConnectionStatus(c.env);
+
+  return c.json({
+    ok: true,
+    status,
+    summary,
   });
 });

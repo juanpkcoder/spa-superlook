@@ -125,6 +125,31 @@ export async function buildClientCitaUrl(env: Env, citaId: string): Promise<{
 }
 
 /**
+ * Genera y verifica un token HMAC exclusivo para que Mamá apruebe o rechace
+ * una solicitud de pago en efectivo en 1 toque desde WhatsApp sin abrir el dashboard.
+ */
+export async function generateAdminActionToken(citaId: string, env: Env): Promise<string> {
+  const secret = getDashboardSigningSecret(env) || 'superlook-dev-fallback-secret-change-in-prod';
+  return hmacSha256Hex(secret, `admin-cash-action:${citaId}`);
+}
+
+export async function verifyAdminActionToken(
+  citaId: string,
+  token: string | undefined | null,
+  env: Env
+): Promise<boolean> {
+  if (!citaId || !token) return false;
+  const expected = await generateAdminActionToken(citaId, env);
+  return timingSafeEqualStr(expected.toLowerCase(), token.trim().toLowerCase());
+}
+
+export async function buildAdminCashDecisionUrl(env: Env, citaId: string): Promise<string> {
+  const token = await generateAdminActionToken(citaId, env);
+  const baseUrl = (env.DASHBOARD_URL || 'https://spa-superlook.vercel.app').replace(/\/$/, '');
+  return `${baseUrl}/api/efectivo/${encodeURIComponent(citaId)}/decidir?token=${encodeURIComponent(token)}`;
+}
+
+/**
  * Genera un token de sesión administrativo firmado con HMAC (válido por 24 horas).
  */
 export async function createAdminSessionToken(env: Env): Promise<string> {

@@ -1,5 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
-
 :root {
   --pink-50: #fef5f9;
   --pink-100: #fce8f1;
@@ -61,57 +59,34 @@ h1, h2, h3 {
   font-family: 'Cormorant Garamond', Georgia, serif;
 }
 
-/* Orbes ambientales animados de fondo */
+/* Fondo decorativo estático súper liviano (0 filter:blur, 0 repaints GPU) */
 .ambient-bg {
   position: fixed;
   inset: 0;
   pointer-events: none;
   z-index: -1;
-  overflow: hidden;
-}
-
-.ambient-orb {
-  position: absolute;
-  border-radius: 50%;
-  filter: blur(85px);
-  opacity: 0.55;
-  animation: floatOrb 16s ease-in-out infinite alternate;
-}
-
-.orb-pink {
-  width: 480px;
-  height: 480px;
-  background: radial-gradient(circle, rgba(248, 204, 224, 0.75), transparent 70%);
-  top: -120px;
-  left: -100px;
-}
-
-.orb-blue {
-  width: 520px;
-  height: 520px;
-  background: radial-gradient(circle, rgba(189, 228, 248, 0.78), transparent 70%);
-  top: 40px;
-  right: -140px;
-  animation-delay: -6s;
-}
-
-@keyframes floatOrb {
-  0% {
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-  100% {
-    transform: translate3d(35px, 28px, 0) scale(1.08);
-  }
+  background:
+    radial-gradient(circle at 8% 8%, rgba(248, 204, 224, 0.42), transparent 38%),
+    radial-gradient(circle at 92% 14%, rgba(189, 228, 248, 0.45), transparent 40%);
 }
 
 @keyframes fadeInUp {
   from {
     opacity: 0;
-    transform: translate3d(0, 18px, 0);
+    transform: translate3d(0, 12px, 0);
   }
   to {
     opacity: 1;
     transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes pulseHighlight {
+  0% {
+    box-shadow: 0 0 0 0 rgba(216, 92, 147, 0.35);
+  }
+  100% {
+    box-shadow: 0 0 0 12px rgba(216, 92, 147, 0);
   }
 }
 
@@ -125,15 +100,11 @@ h1, h2, h3 {
 }
 
 .animate-view {
-  animation: fadeInUp 0.55s var(--ease-out-expo) both;
+  animation: fadeInUp 0.28s var(--ease-out-expo) both;
 }
 
-.stagger-1 {
-  animation: fadeInUp 0.6s var(--ease-out-expo) 0.06s both;
-}
-
-.stagger-2 {
-  animation: fadeInUp 0.6s var(--ease-out-expo) 0.14s both;
+.pulse-highlight {
+  animation: pulseHighlight 0.65s ease-out;
 }
 
 /* Header con Glassmorphism */
@@ -324,13 +295,42 @@ h1, h2, h3 {
 }
 
 .card {
-  background: rgba(255, 255, 255, 0.94);
-  backdrop-filter: blur(12px);
+  background: rgba(255, 255, 255, 0.97);
   border-radius: var(--radius-lg);
   padding: 1.5rem;
   box-shadow: var(--shadow-card);
-  border: 1px solid rgba(226, 231, 240, 0.9);
-  transition: transform 0.35s var(--ease-out-expo), box-shadow 0.35s var(--ease-out-expo);
+  border: 1px solid rgba(226, 231, 240, 0.92);
+}
+
+@media (min-width: 961px) {
+  .booking-sticky-card {
+    position: sticky;
+    top: 90px;
+    max-height: calc(100vh - 108px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+
+.service-search-box {
+  margin-bottom: 0.85rem;
+}
+
+.selected-service-banner {
+  background: linear-gradient(135deg, var(--pink-50), var(--blue-50));
+  border: 1px solid var(--pink-200);
+  border-radius: var(--radius-sm);
+  padding: 0.65rem 0.85rem;
+  margin-bottom: 0.95rem;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.65rem;
+  font-size: 0.83rem;
+}
+
+.selected-service-banner strong {
+  color: var(--pink-700);
 }
 
 .card-pink {
@@ -413,21 +413,40 @@ h1, h2, h3 {
   padding: 1.05rem;
   cursor: pointer;
   background: #fff;
-  transition: all 0.3s var(--ease-out-expo);
-  animation: fadeInUp 0.45s var(--ease-out-expo) both;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease, background-color 0.18s ease;
+  -webkit-tap-highlight-color: transparent;
 }
 
 .service-item:hover {
   border-color: var(--pink-500);
-  transform: translateY(-3px);
   box-shadow: var(--shadow-hover);
 }
 
 .service-item.selected {
   border-color: var(--pink-700);
   background: linear-gradient(135deg, #fff 0%, var(--pink-50) 100%);
-  box-shadow: 0 10px 24px -6px rgba(216, 92, 147, 0.22);
-  transform: translateY(-2px);
+  box-shadow: 0 8px 20px -6px rgba(216, 92, 147, 0.24);
+}
+
+.service-cta-row {
+  margin-top: 0.6rem;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.service-cta-pill {
+  font-size: 0.75rem;
+  font-weight: 800;
+  padding: 0.28rem 0.75rem;
+  border-radius: 999px;
+  background: var(--neutral-100);
+  color: var(--blue-800);
+  transition: background-color 0.18s ease, color 0.18s ease;
+}
+
+.service-item.selected .service-cta-pill {
+  background: linear-gradient(135deg, var(--pink-700), var(--blue-600));
+  color: #fff;
 }
 
 .service-top {
@@ -556,14 +575,12 @@ label {
   font-size: 0.84rem;
   cursor: pointer;
   text-align: center;
-  transition: all 0.22s var(--ease-out-expo);
-  animation: fadeInUp 0.35s var(--ease-out-expo) both;
+  transition: border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease;
 }
 
 .slot-btn:hover {
   border-color: var(--blue-600);
   background: var(--blue-50);
-  transform: translateY(-2px);
 }
 
 .slot-btn.selected {
@@ -571,7 +588,119 @@ label {
   color: #fff;
   border-color: transparent;
   box-shadow: 0 6px 14px rgba(36, 120, 166, 0.28);
-  transform: translateY(-2px) scale(1.03);
+}
+
+/* Selector visual de método de pago en formulario de reserva */
+.payment-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0.5rem;
+}
+
+@media (max-width: 600px) {
+  .payment-mode-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.payment-mode-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.18rem;
+  text-align: left;
+  padding: 0.65rem 0.72rem;
+  border-radius: var(--radius-sm);
+  border: 1.5px solid var(--neutral-200);
+  background: #fff;
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.payment-mode-card:hover {
+  border-color: var(--pink-500);
+}
+
+.payment-mode-card .pm-title {
+  font-size: 0.82rem;
+  font-weight: 800;
+  color: var(--neutral-900);
+}
+
+.payment-mode-card .pm-sub {
+  font-size: 0.7rem;
+  line-height: 1.25;
+  color: var(--neutral-500);
+}
+
+.payment-mode-card.active {
+  border-color: var(--pink-700);
+  background: linear-gradient(135deg, #fff, var(--pink-50));
+  box-shadow: 0 6px 16px -4px rgba(158, 51, 99, 0.22);
+}
+
+.payment-mode-card.payment-mode-cash.active {
+  border-color: #157347;
+  background: linear-gradient(135deg, #fff, #e7f8ef);
+  box-shadow: 0 6px 16px -4px rgba(21, 115, 71, 0.22);
+}
+
+/* Barra flotante móvil de servicio seleccionado */
+.mobile-selected-bar {
+  display: none;
+}
+
+@media (max-width: 960px) {
+  .mobile-selected-bar {
+    position: fixed;
+    left: 0.75rem;
+    right: 0.75rem;
+    bottom: calc(74px + env(safe-area-inset-bottom, 0px));
+    z-index: 62;
+    background: rgba(24, 29, 38, 0.94);
+    color: #fff;
+    border-radius: 14px;
+    padding: 0.6rem 0.75rem;
+    box-shadow: 0 12px 30px rgba(24, 29, 38, 0.28);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+  }
+
+  .mobile-selected-bar .msb-info {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .mobile-selected-bar .msb-label {
+    font-size: 0.64rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--pink-200);
+    font-weight: 800;
+  }
+
+  .mobile-selected-bar .msb-name {
+    font-size: 0.82rem;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+.web-chat-pay-btn {
+  display: inline-flex;
+  margin-top: 0.5rem;
+  padding: 0.48rem 0.85rem;
+  border-radius: 9px;
+  background: linear-gradient(135deg, var(--pink-700), var(--blue-600));
+  color: #fff !important;
+  font-size: 0.8rem;
+  font-weight: 800;
+  text-decoration: none !important;
 }
 
 .financial-breakdown {
@@ -741,12 +870,6 @@ label {
   padding: 0.8rem;
   font-size: 0.82rem;
   box-shadow: 0 4px 12px rgba(24, 29, 38, 0.04);
-  transition: transform 0.25s var(--ease-out-expo);
-  animation: fadeInUp 0.35s var(--ease-out-expo) both;
-}
-
-.ticket-mini-card:hover {
-  transform: translateY(-2px);
 }
 
 .ticket-time-pill {
@@ -793,6 +916,12 @@ label {
   color: var(--success-text);
 }
 
+.status-PENDIENTE_APROBACION {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fcd34d;
+}
+
 .status-PENDIENTE_PAGO {
   background: var(--warn-bg);
   color: var(--warn-text);
@@ -808,7 +937,8 @@ label {
   color: var(--blue-800);
 }
 
-.status-CANCELADA {
+.status-CANCELADA,
+.status-RECHAZADA {
   background: var(--neutral-200);
   color: var(--neutral-700);
 }
@@ -830,6 +960,41 @@ label {
 .toolbar-actions {
   display: flex;
   gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.notion-status-box {
+  background: var(--neutral-50);
+  border: 1px solid var(--neutral-200);
+  border-radius: var(--radius-sm);
+  padding: 0.8rem 0.95rem;
+  font-size: 0.85rem;
+}
+
+.notion-guide-details {
+  margin-top: 0.85rem;
+  padding-top: 0.65rem;
+  border-top: 1px dashed var(--blue-200);
+  font-size: 0.8rem;
+  color: var(--neutral-700);
+}
+
+.notion-guide-details summary {
+  cursor: pointer;
+  font-weight: 800;
+  color: var(--blue-800);
+}
+
+.notion-guide-details ol {
+  margin-top: 0.55rem;
+  padding-left: 1.25rem;
+  display: grid;
+  gap: 0.35rem;
+}
+
+.notion-guide-details a {
+  color: var(--pink-700);
+  font-weight: 700;
 }
 
 .kpi-grid {
@@ -1339,8 +1504,8 @@ label {
 
   .fab-concierge {
     right: 0.85rem;
-    bottom: calc(74px + env(safe-area-inset-bottom, 0px));
-    padding: 0.68rem 1rem;
+    bottom: calc(134px + env(safe-area-inset-bottom, 0px));
+    padding: 0.64rem 0.95rem;
     font-size: 0.78rem;
   }
 
@@ -1377,7 +1542,7 @@ label {
     box-shadow: 0 -8px 26px rgba(24, 29, 38, 0.1);
     padding: 0.45rem 0.5rem calc(0.5rem + env(safe-area-inset-bottom, 0px));
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(2, 1fr);
     gap: 0.35rem;
     flex-wrap: nowrap;
   }
@@ -1501,9 +1666,13 @@ label {
   }
 
   .toolbar-actions {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
+    display: flex;
+    flex-wrap: wrap;
     gap: 0.5rem;
+  }
+
+  .toolbar-actions .btn {
+    flex: 1 1 130px;
   }
 
   .kpi-grid {

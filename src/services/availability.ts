@@ -1,0 +1,188 @@
+import {
+  CASH_APPROVAL_HOLD_MINUTES,
+  CASH_PENDING_TX_MARKER,
+  CitaRow,
+  ONLINE_PAYMENT_HOLD_MINUTES,
+} from '../types';
+
+export type BusyBlockRow = Pick<
+  CitaRow,
+  'fecha_hora_inicio' | 'fecha_hora_fin' | 'estado' | 'wompi_transaction_id' | 'created_at'
+>;
+
+export const BUSINESS_OPEN_HOUR = 8;
+export const BUSINESS_CLOSE_HOUR = 18;
+export const SLOT_STEP_MINUTES = 30;
+export const MIN_LEAD_MINUTES_TODAY = 15;
+
+/**
+ * Devuelve la fecha actual en Colombia (UTC-5) en formato YYYY-MM-DD.
+ */
+export function getTodayBogotaYmd(nowMs = Date.now()): string {
+  return new Date(nowMs - 5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+/**
+ * Convierte un ISO string a representación legible en hora Colombia (UTC-5).
+ */
+export function formatBogotaDateTimeReadable(isoString: string): string {
+  const d = new Date(isoString);
+  if (Number.isNaN(d.getTime())) return isoString;
+  const bogota = new Date(d.getTime() - 5 * 60 * 60 * 1000);
+  const ymd = bogota.toISOString().slice(0, 10);
+  const hhmm = bogota.toISOString().slice(11, 16);
+  return `${ymd} ${hhmm} (Colombia)`;
+}
+
+/**
+ * Calcula la ventana UTC exacta que cubre un día completo en Colombia (UTC-5),
+ * con un pequeño margen de seguridad para citas que cruzan medianoche UTC.
+ */
+export function getBogotaDayUtcBounds(fechaYmd: string): { dayStartUtc: string; dayEndUtc: string } {
+  const start = new Date(`${fechaYmd}T00:00:00-05:00`);
+  if (Number.isNaN(start.getTime())) {
+    return {
+      dayStartUtc: `${fechaYmd}T00:00:00.000Z`,
+      dayEndUtc: `${fechaYmd}T23:59:59.999Z`,
+    };
+  }
+  const end = new Date(start.getTime() + 24 * 60 * 60 * 1000 - 1);
+  return {
+    dayStartUtc: start.toISOString(),
+    dayEndUtc: end.toISOString(),
+  };
+}
+
+/**
+ * Consulta una ÚNICA vez los bloques ocupados activos en la fecha solicitada:
+ * - CONFIRMADA: bloquea siempre
+ * - PENDIENTE_APROBACION / solicitud efectivo pendiente: bloquea por 2 horas (120 min)
+ * - PENDIENTE_PAGO (online): bloquea por 20 minutos
+ */
+export async function fetchBusyBlocksForDate(
+  db: D1Database,
+  fechaYmd: string
+): Promise<BusyBlockRow[]> {
+  const { dayStartUtc, dayEndUtc } = getBogotaDayUtcBounds(fechaYmd);
+  const nowMs = Date.now();
+  const cutoffOnlineIso = new Date(nowMs - ONLINE_PAYMENT_HOLD_MINUTES * 60 * 1000).toISOString();
+  const cutoffCashIso = new Date(nowMs - CASH_APPROVAL_HOLD_MINUTES * 60 * 1000).toISOString();
+
+  const { results } = await db
+    .prepare(
+      `SELECT fecha_hora_inicio, fecha_hora_fin, estado, wompi_transaction_id, created_at
+       FROM citas
+       WHERE fecha_hora_inicio <= ?1
+         AND fecha_hora_fin >= ?2
+         AND (
+           estado = 'CONFIRMADA'
+           OR (estado = 'PENDIENTE_APROBACION' AND created_at > ?4)
+           OR (estado = 'PENDIENTE_PAGO' AND wompi_transaction_id = ?5 AND created_at > ?4)
+           OR (estado = 'PENDIENTE_PAGO' AND COALESCE(wompi_transaction_id, '') != ?5 AND created_at > ?3)
+         )
+       ORDER BY fecha_hora_inicio ASC`
+    )
+    .bind(dayEndUtc, dayStartUtc, cutoffOnlineIso, cutoffCashIso, CASH_PENDING_TX_MARKER)
+    .all<BusyBlockRow>();
+
+  return results || [];
+}
+
+/**
+ * Verifica si existe un solapamiento real contra citas activas antes de insertar una nueva reserva.
+ */
+export async function findBookingConflict(
+  db: D1Database,
+  fechaHoraInicioIso: string,
+  fechaHoraFinIso: string
+): Promise<Pick<CitaRow, 'id' | 'estado'> | null> {
+  const nowMs = Date.now();
+  const cutoffOnlineIso = new Date(nowMs - ONLINE_PAYMENT_HOLD_MINUTES * 60 * 1000).toISOString();
+  const cutoffCashIso = new Date(nowMs - CASH_APPROVAL_HOLD_MINUTES * 60 * 1000).toISOString();
+
+  const conflicto = await db
+    .prepare(
+      `SELECT id, estado FROM citas
+       WHERE fecha_hora_inicio < ?1
+         AND fecha_hora_fin > ?2
+         AND (
+           estado = 'CONFIRMADA'
+           OR (estado = 'PENDIENTE_APROBACION' AND created_at > ?4)
+           OR (estado = 'PENDIENTE_PAGO' AND wompi_transaction_id = ?5 AND created_at > ?4)
+           OR (estado = 'PENDIENTE_PAGO' AND COALESCE(wompi_transaction_id, '') != ?5 AND created_at > ?3)
+         )
+       LIMIT 1`
+    )
+    .bind(
+      fechaHoraFinIso,
+      fechaHoraInicioIso,
+      cutoffOnlineIso,
+      cutoffCashIso,
+      CASH_PENDING_TX_MARKER
+    )
+    .first<Pick<CitaRow, 'id' | 'estado'>>();
+
+  return conflicto || null;
+}
+
+/**
+ * Calcula en memoria (0 consultas adicionales) los horarios libres para una fecha y duración,
+ * filtrando automáticamente horas pasadas cuando la fecha corresponde a hoy (hora Colombia).
+ */
+export function computeAvailableSlotsFromBusy(
+  fechaYmd: string,
+  duracionMinutos: number,
+  citasOcupadas: Array<Pick<CitaRow, 'fecha_hora_inicio' | 'fecha_hora_fin'>>,
+  nowMs = Date.now()
+): string[] {
+  const safeDuration = Math.max(15, Number(duracionMinutos) || 60);
+  const todayBogota = getTodayBogotaYmd(nowMs);
+  if (fechaYmd < todayBogota) {
+    return [];
+  }
+
+  const minAllowedStartMs =
+    fechaYmd === todayBogota ? nowMs + MIN_LEAD_MINUTES_TODAY * 60 * 1000 : 0;
+
+  const busyIntervals = (citasOcupadas || [])
+    .map((c) => ({
+      start: new Date(c.fecha_hora_inicio).getTime(),
+      end: new Date(c.fecha_hora_fin).getTime(),
+    }))
+    .filter((b) => Number.isFinite(b.start) && Number.isFinite(b.end));
+
+  const bloquesDisponibles: string[] = [];
+
+  for (
+    let mins = BUSINESS_OPEN_HOUR * 60;
+    mins + safeDuration <= BUSINESS_CLOSE_HOUR * 60;
+    mins += SLOT_STEP_MINUTES
+  ) {
+    const hh = String(Math.floor(mins / 60)).padStart(2, '0');
+    const mm = String(mins % 60).padStart(2, '0');
+    const slotStartMs = new Date(`${fechaYmd}T${hh}:${mm}:00-05:00`).getTime();
+    if (!Number.isFinite(slotStartMs)) continue;
+    if (minAllowedStartMs && slotStartMs < minAllowedStartMs) continue;
+
+    const slotEndMs = slotStartMs + safeDuration * 60 * 1000;
+    const hayCruce = busyIntervals.some((b) => slotStartMs < b.end && b.start < slotEndMs);
+
+    if (!hayCruce) {
+      bloquesDisponibles.push(`${hh}:${mm}`);
+    }
+  }
+
+  return bloquesDisponibles;
+}
+
+/**
+ * Atajo en una sola consulta para el Bot IA o verificaciones de disponibilidad.
+ */
+export async function calcularBloquesDisponiblesFast(
+  db: D1Database,
+  fechaYmd: string,
+  duracionMinutos: number
+): Promise<string[]> {
+  const busy = await fetchBusyBlocksForDate(db, fechaYmd);
+  return computeAvailableSlotsFromBusy(fechaYmd, duracionMinutos, busy);
+}

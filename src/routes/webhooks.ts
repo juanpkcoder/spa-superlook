@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import {
+  ChatSesionRow,
   CitaConServicioRow,
   Env,
   formatCOP,
@@ -16,11 +17,19 @@ import {
 } from '../services/bold';
 import {
   downloadWhatsAppMediaAsBase64,
+  normalizeWhatsAppPhone,
+  notifyAdminPhonesText,
   sendWhatsAppTemplate,
-  sendWhatsAppText,
 } from '../services/whatsapp';
-import { handleIncomingWhatsAppMessage } from '../services/gemini-bot';
+import { handleIncomingWhatsAppMessage, parseChatSession } from '../services/gemini-bot';
 import { handleAdminWhatsAppQuoteCommand } from '../services/quotes';
+import { handleAdminWhatsAppCashAndAgendaCommand } from '../services/cash-requests';
+import {
+  syncCitaToNotion,
+  syncNotionBidirectional,
+  verifyNotionWebhookSignature,
+} from '../services/notion';
+import { formatBogotaDateTimeReadable } from '../services/availability';
 import {
   buildClientCitaUrl,
   verifyMetaWebhookSignature,
@@ -147,19 +156,25 @@ webhookRoutes.post('/wompi', async (c) => {
       clientConfirmationText
     );
 
-    if (c.env.ADMIN_PHONE) {
-      const adminAlertText =
-        `💰 *[${NOMBRE_OFICIAL_NEGOCIO} - Nueva Reserva Confirmada y Pagada]*\n` +
-        `• ID Cita: ${cita.id}\n` +
-        `• Clienta: ${cita.cliente_nombre} (${cita.cliente_telefono})\n` +
-        `• Servicio: ${servicioNombre}\n` +
-        `• Fecha/Hora: ${cita.fecha_hora_inicio}\n` +
-        `• Pagado (100%): ${totalStr}\n` +
-        `• Reembolso 80% si cancela: ${reembolso80Str}\n` +
-        `• Transacción Wompi: ${tx.id} (${tx.payment_method_type || 'WOMPI'})`;
+    const adminAlertText =
+      `💰 *[${NOMBRE_OFICIAL_NEGOCIO} - Nueva Reserva Confirmada y Pagada]*\n` +
+      `• ID Cita: ${cita.id}\n` +
+      `• Clienta: ${cita.cliente_nombre} (${cita.cliente_telefono})\n` +
+      `• Servicio: ${servicioNombre}\n` +
+      `• Fecha/Hora: ${formatBogotaDateTimeReadable(cita.fecha_hora_inicio)}\n` +
+      `• Pagado (100%): ${totalStr}\n` +
+      `• Reembolso 80% si cancela: ${reembolso80Str}\n` +
+      `• Transacción Wompi: ${tx.id} (${tx.payment_method_type || 'WOMPI'})`;
 
-      await sendWhatsAppText(c.env, c.env.ADMIN_PHONE, adminAlertText);
-    }
+    await Promise.allSettled([
+      notifyAdminPhonesText(c.env, adminAlertText),
+      syncCitaToNotion(c.env, {
+        ...cita,
+        estado: 'CONFIRMADA',
+        wompi_transaction_id: tx.id,
+        metodo_pago: tx.payment_method_type || 'WOMPI',
+      }),
+    ]);
 
     return c.json({
       ok: true,
@@ -179,6 +194,13 @@ webhookRoutes.post('/wompi', async (c) => {
     )
       .bind(tx.id, tx.payment_method_type || 'WOMPI', cita.id)
       .run();
+
+    await syncCitaToNotion(c.env, {
+      ...cita,
+      estado: 'CANCELADA',
+      wompi_transaction_id: tx.id,
+      metodo_pago: tx.payment_method_type || 'WOMPI',
+    }).catch(() => {});
 
     return c.json({
       ok: true,
@@ -312,19 +334,25 @@ webhookRoutes.post('/bold', async (c) => {
       clientConfirmationText
     );
 
-    if (c.env.ADMIN_PHONE) {
-      const adminAlertText =
-        `💰 *[${NOMBRE_OFICIAL_NEGOCIO} - Nueva Reserva Confirmada y Pagada en Bold]*\n` +
-        `• ID Cita: ${cita.id}\n` +
-        `• Clienta: ${cita.cliente_nombre} (${cita.cliente_telefono})\n` +
-        `• Servicio: ${servicioNombre}\n` +
-        `• Fecha/Hora: ${cita.fecha_hora_inicio}\n` +
-        `• Pagado (100%): ${totalStr}\n` +
-        `• Reembolso 80% si cancela: ${reembolso80Str}\n` +
-        `• Transacción Bold: ${txId}`;
+    const adminAlertText =
+      `💰 *[${NOMBRE_OFICIAL_NEGOCIO} - Nueva Reserva Confirmada y Pagada en Bold]*\n` +
+      `• ID Cita: ${cita.id}\n` +
+      `• Clienta: ${cita.cliente_nombre} (${cita.cliente_telefono})\n` +
+      `• Servicio: ${servicioNombre}\n` +
+      `• Fecha/Hora: ${formatBogotaDateTimeReadable(cita.fecha_hora_inicio)}\n` +
+      `• Pagado (100%): ${totalStr}\n` +
+      `• Reembolso 80% si cancela: ${reembolso80Str}\n` +
+      `• Transacción Bold: ${txId}`;
 
-      await sendWhatsAppText(c.env, c.env.ADMIN_PHONE, adminAlertText);
-    }
+    await Promise.allSettled([
+      notifyAdminPhonesText(c.env, adminAlertText),
+      syncCitaToNotion(c.env, {
+        ...cita,
+        estado: 'CONFIRMADA',
+        wompi_transaction_id: txId,
+        metodo_pago: payload.data?.payment_method || 'BOLD',
+      }),
+    ]);
 
     return c.json({
       ok: true,
@@ -344,6 +372,13 @@ webhookRoutes.post('/bold', async (c) => {
     )
       .bind(txId, cita.id)
       .run();
+
+    await syncCitaToNotion(c.env, {
+      ...cita,
+      estado: 'CANCELADA',
+      wompi_transaction_id: txId,
+      metodo_pago: 'BOLD',
+    }).catch(() => {});
 
     return c.json({
       ok: true,
@@ -397,6 +432,17 @@ interface MetaWhatsAppWebhookBody {
             mime_type?: string;
           };
         }>;
+        // Coexistencia WhatsApp Business App: mensajes que Mamá responde directo desde la app del celular
+        message_echoes?: Array<{
+          from?: string;
+          to?: string;
+          id?: string;
+          timestamp?: string;
+          type?: string;
+          text?: {
+            body?: string;
+          };
+        }>;
       };
     }>;
   }>;
@@ -446,8 +492,21 @@ webhookRoutes.post('/whatsapp', async (c) => {
     contactName?: string;
   }> = [];
 
+  const echoTasks: Array<{ to: string; text: string }> = [];
+
   for (const entry of entries) {
     for (const change of entry.changes || []) {
+      // Coexistencia WhatsApp Business App: detectar cuando Mamá responde manualmente desde su teléfono corporativo
+      if (change.field === 'smb_message_echoes' || Array.isArray(change.value?.message_echoes)) {
+        for (const echo of change.value?.message_echoes || []) {
+          const toPhone = normalizeWhatsAppPhone(echo.to || '');
+          const echoText = (echo.text?.body || '').trim();
+          if (toPhone && echoText) {
+            echoTasks.push({ to: toPhone, text: echoText });
+          }
+        }
+      }
+
       const contactName = change.value?.contacts?.[0]?.profile?.name || 'Clienta WhatsApp';
       const messages = change.value?.messages || [];
       for (const msg of messages) {
@@ -472,12 +531,59 @@ webhookRoutes.post('/whatsapp', async (c) => {
   }
 
   const processAllMessages = async () => {
+    // 0. Coexistencia WhatsApp Business App: si Mamá respondió directamente desde la app,
+    //    guardar su mensaje y pausar automáticamente el Bot en ese chat (o reactivarlo si escribió "/bot")
+    for (const echo of echoTasks) {
+      try {
+        const existing = await c.env.DB.prepare(
+          'SELECT telefono, historial_json, updated_at FROM chat_sesiones WHERE telefono = ?1'
+        )
+          .bind(echo.to)
+          .first<ChatSesionRow>();
+
+        const session = parseChatSession(existing?.historial_json);
+        const nowIso = new Date().toISOString();
+        const wantsReactivate = /^(\/bot|reactivar\s+bot|bot\s+on)$/i.test(echo.text);
+        session.human_takeover = !wantsReactivate;
+        session.turns.push({
+          role: 'model',
+          text: echo.text,
+          sender: 'admin',
+          timestamp: nowIso,
+        });
+        if (session.turns.length > 25) {
+          session.turns = session.turns.slice(session.turns.length - 25);
+        }
+
+        await c.env.DB.prepare(
+          `INSERT INTO chat_sesiones (telefono, historial_json, updated_at)
+           VALUES (?1, ?2, ?3)
+           ON CONFLICT(telefono) DO UPDATE SET
+             historial_json = excluded.historial_json,
+             updated_at = excluded.updated_at`
+        )
+          .bind(echo.to, JSON.stringify(session), nowIso)
+          .run();
+      } catch (err) {
+        console.error(`Error procesando echo WhatsApp Business hacia ${echo.to}:`, err);
+      }
+    }
+
     for (const task of incomingTasks) {
       try {
-        // 1. Si el mensaje viene del WhatsApp personal de Mamá (ADMIN_PHONE) y es un comando
-        //    de aprobación/ajuste de cotización (ej: "APROBAR COT-101", "PRECIO COT-101 85000", "85000"),
-        //    procesarlo directamente sin activar el bot de clientas.
+        // 1A. Si el mensaje viene de alguno de los teléfonos autorizados de Mamá (personal o corporativo)
+        //     y es un comando de efectivo / agenda / bot (ej: "ACEPTAR EFE-101", "RECHAZAR EFE-101", "AGENDA HOY"):
         if (!task.isImage) {
+          const handledAsAdminCashOrAgenda = await handleAdminWhatsAppCashAndAgendaCommand(
+            c.env,
+            task.from,
+            task.text
+          );
+          if (handledAsAdminCashOrAgenda) {
+            continue;
+          }
+
+          // 1B. Comandos de cotizaciones (ej: "APROBAR COT-101", "PRECIO COT-101 85000", "85000")
           const handledAsAdminQuote = await handleAdminWhatsAppQuoteCommand(
             c.env,
             task.from,
@@ -522,5 +628,57 @@ webhookRoutes.post('/whatsapp', async (c) => {
   return c.json({
     ok: true,
     queued: incomingTasks.length,
+    echoes: echoTasks.length,
   });
+});
+
+/**
+ * POST /webhooks/notion
+ * Recibe eventos en tiempo real de Notion Webhooks (creación manual de citas por Mamá,
+ * cambio de estado de efectivo o reagendamiento en Notion Calendar) y sincroniza hacia Supabase.
+ */
+webhookRoutes.post('/notion', async (c) => {
+  const rawBody = await c.req.text();
+
+  let payload: { verification_token?: string; type?: string; [key: string]: unknown };
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    return c.json({ ok: false, error: 'Payload JSON inválido' }, 400);
+  }
+
+  // Handshake oficial de verificación de Webhook en Notion Developer Portal
+  if (payload.verification_token) {
+    console.log('Notion webhook verification_token recibido:', payload.verification_token);
+    return c.json({ ok: true, verification_token: payload.verification_token });
+  }
+
+  if (c.env.NOTION_WEBHOOK_SECRET && c.env.NOTION_WEBHOOK_SECRET.trim() !== '') {
+    const sig =
+      c.req.header('X-Notion-Signature') || c.req.header('x-notion-signature');
+    const valid = await verifyNotionWebhookSignature(
+      rawBody,
+      sig,
+      c.env.NOTION_WEBHOOK_SECRET.trim()
+    );
+    if (!valid) {
+      return c.json({ ok: false, error: 'Firma X-Notion-Signature inválida' }, 401);
+    }
+  }
+
+  const runSync = async () => {
+    await syncNotionBidirectional(c.env, { minIntervalMs: 0, includePush: false });
+  };
+
+  try {
+    if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+      c.executionCtx.waitUntil(runSync());
+    } else {
+      await runSync();
+    }
+  } catch {
+    await runSync();
+  }
+
+  return c.json({ ok: true, event: payload.type || 'notion.sync' });
 });
