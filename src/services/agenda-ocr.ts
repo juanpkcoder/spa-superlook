@@ -127,7 +127,10 @@ export async function parseHandwrittenAgendaPhoto(
   }
 
   const { results: servicios } = await env.DB.prepare(
-    'SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop, activo FROM servicios WHERE activo = 1 ORDER BY categoria ASC, id ASC'
+    `SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop, activo
+     FROM servicios
+     WHERE activo = 1 OR LOWER(categoria) = 'mantenimiento' OR LOWER(nombre) = 'mantenimiento'
+     ORDER BY categoria ASC, id ASC`
   ).all<ServicioRow>();
 
   const srvList = servicios || [];
@@ -146,7 +149,9 @@ export async function parseHandwrittenAgendaPhoto(
   const catalogGuide = srvList
     .map(
       (s) =>
-        `ID=${s.id} | [${s.categoria || 'General'}] ${s.nombre} | ${s.duracion_minutos} min | Base ${formatCOP(s.precio_cop)}`
+        `ID=${s.id} | [${s.categoria || 'General'}] ${s.nombre} | ${s.duracion_minutos} min | ${
+          s.precio_cop > 0 ? `Base ${formatCOP(s.precio_cop)}` : 'Valor acordado en cotización'
+        }`
     )
     .join('\n');
 
@@ -167,6 +172,7 @@ ${catalogGuide}
 REGLAS CRÍTICAS DE LECTURA DE LETRA A MANO:
 1. Horario típico del salón: 08:00 a 19:00. Si dice "2", "2:30", "3", "4", "5" sin AM/PM, es de la tarde ("14:00", "14:30", "15:00", "16:00", "17:00"). Si dice "8", "9", "10", "11", es de la mañana ("08:00".."11:00"). Si no tiene hora escrita, usa "10:00" y marca confianza "baja".
 2. Abreviaturas comunes en Colombia:
+   - "mant" / "mantenimiento" / "retoque" -> Mantenimiento (anota en "notas" para qué es el mantenimiento, ej. "Uñas acrílicas" o "Pestañas")
    - "mani" / "manic" / "uñas trad" -> Manicure Tradicional
    - "semi" / "semiperm" -> Manicure Semipermanente Unicolor (o con Diseño si dice diseño/decor/nail art)
    - "acril" / "acrílicas" -> Uñas en Acrílico
@@ -176,7 +182,7 @@ REGLAS CRÍTICAS DE LECTURA DE LETRA A MANO:
    - "kera" / "alisado" -> Keratina
    - "cirugia" -> Cirugía Capilar
    - "laminado" -> Laminado Capilar
-   - "tinte" / "color" / "raiz" / "retoque" -> Analogía de Color / Colorimetría
+   - "tinte" / "color" / "raiz" -> Analogía de Color / Colorimetría
    - "balay" -> Balayage Profesional
    - "baby" -> Babylights
    - "mechas" / "rayitos" / "ilum" -> Mechas / Iluminaciones / Rayitos

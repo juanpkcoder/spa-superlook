@@ -72,6 +72,15 @@ export interface ServicioRow {
   activo: number;
 }
 
+export function isMaintenanceService(
+  srv?: Pick<ServicioRow, 'categoria' | 'nombre'> | null
+): boolean {
+  if (!srv) return false;
+  const cat = (srv.categoria || '').trim().toLowerCase();
+  const nom = (srv.nombre || '').trim().toLowerCase();
+  return cat === 'mantenimiento' || nom === 'mantenimiento';
+}
+
 export interface CitaRow {
   id: string;
   cliente_nombre: string;

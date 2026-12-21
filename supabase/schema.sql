@@ -156,4 +156,5 @@ INSERT INTO public.servicios (categoria, nombre, descripcion, duracion_minutos, 
   ('Pestañas & Mirada', 'Pestañas en Tira (Aplicación Profesional)', 'Postura profesional de pestañas en tira adaptadas a la forma de tu ojo, ideales para eventos y ocasiones especiales.', 20, 25000, 1),
   ('Pestañas & Mirada', 'Pestañas Punto a Punto', 'Aplicación de racimos ligeros punto a punto para realce y volumen inmediato en la mirada.', 40, 40000, 1),
   ('Pestañas & Mirada', 'Extensiones de Pestañas Pelo a Pelo (Efecto Natural)', 'Extensión clásica fibra por fibra con acabado sutil, elegante y natural adaptado a tus pestañas.', 105, 85000, 1),
-  ('Pestañas & Mirada', 'Extensiones de Pestañas Volumen 3D', 'Diseño de abanicos ligeros 3D para una mirada más densa, definida y glamorosa sin maltratar tu pestaña natural.', 120, 115000, 1);
+  ('Pestañas & Mirada', 'Extensiones de Pestañas Volumen 3D', 'Diseño de abanicos ligeros 3D para una mirada más densa, definida y glamorosa sin maltratar tu pestaña natural.', 120, 115000, 1),
+  ('Mantenimiento', 'Mantenimiento', 'Servicio de mantenimiento (uñas, cabello, pestañas u otro) con valor acordado en cotización con la especialista.', 60, 0, 0);

@@ -253,9 +253,40 @@
                 <select id="manServicio" class="form-control" onchange="onManualServiceChange()" required></select>
               </div>
               <div class="form-group">
-                <label for="manMonto">Valor Recibido (COP)</label>
+                <label for="manMonto" id="manMontoLabel">Valor Recibido (COP)</label>
                 <input type="number" id="manMonto" class="form-control" min="1000" step="1000" placeholder="Ej: 120000" required />
+                <div id="manMontoHint" class="field-micro-hint hidden">
+                  💡 Ingresa el valor acordado en la cotización con la clienta (o cárgala abajo en 1 toque).
+                </div>
               </div>
+            </div>
+
+            <div id="manMantenimientoBox" class="maintenance-helper-box hidden">
+              <div class="maintenance-helper-header">
+                <strong>🛠️ Detalles de Mantenimiento & Valor Cotizado</strong>
+                <span>Se guarda en la agenda, WhatsApp y Notion</span>
+              </div>
+              <div class="form-row">
+                <div class="form-group" style="margin-bottom:0.55rem;">
+                  <label for="manCotizacionSelect">Cargar valor desde cotización aprobada (Opcional)</label>
+                  <select id="manCotizacionSelect" class="form-control" onchange="onManualApprovedQuoteSelect()">
+                    <option value="">— Ingresar datos y valor manualmente —</option>
+                  </select>
+                </div>
+                <div class="form-group" style="margin-bottom:0.55rem;">
+                  <label for="manDetalleMantenimiento">¿Para qué es el mantenimiento? (Opcional)</label>
+                  <input type="text" id="manDetalleMantenimiento" class="form-control" placeholder="Ej: Uñas acrílicas, Retoque keratina, Pestañas..." />
+                </div>
+              </div>
+              <div class="quick-tag-pills" aria-label="Accesos rápidos de mantenimiento">
+                <button type="button" class="quick-tag-pill" onclick="setManualMaintenanceDetail('Uñas acrílicas')">💅 Uñas acrílicas</button>
+                <button type="button" class="quick-tag-pill" onclick="setManualMaintenanceDetail('Semipermanente')">💅 Semipermanente</button>
+                <button type="button" class="quick-tag-pill" onclick="setManualMaintenanceDetail('Gel / Poligel')">💅 Gel / Poligel</button>
+                <button type="button" class="quick-tag-pill" onclick="setManualMaintenanceDetail('Keratina / Alisado')">✨ Keratina / Alisado</button>
+                <button type="button" class="quick-tag-pill" onclick="setManualMaintenanceDetail('Color / Retoque de raíz')">💇‍♀️ Color / Raíz</button>
+                <button type="button" class="quick-tag-pill" onclick="setManualMaintenanceDetail('Pestañas')">👁️ Pestañas</button>
+              </div>
+              <input type="hidden" id="manCotizacionCode" value="" />
             </div>
 
             <div class="form-row">

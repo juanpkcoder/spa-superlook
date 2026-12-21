@@ -1314,8 +1314,10 @@ function renderAdminQuotes() {
     badge.textContent = pendingCount > 0 ? `(${pendingCount})` : '';
   }
 
+  populateManualApprovedQuotesDropdown();
+
   if (state.adminQuotes.length === 0) {
-    container.innerHTML = `<div class="empty-state">Aún no hay cotizaciones registradas. Cuando una clienta envíe una foto o pida cotizar un diseño, aparecerá aquí y en tu WhatsApp personal.</div>`;
+    container.innerHTML = `<div class="empty-state">Aún no hay cotizaciones registradas. Cuando una clienta envíe una foto o pida cotizar un diseño o mantenimiento, aparecerá aquí y en tu WhatsApp personal.</div>`;
     return;
   }
 
@@ -1324,6 +1326,10 @@ function renderAdminQuotes() {
     .map((q) => {
       const safeCode = escapeHtml(q.code);
       const isPending = q.estado === 'PENDIENTE';
+      const isApproved = q.estado === 'APROBADA';
+      const isMaint =
+        Boolean(q.mantenimiento_para) ||
+        String(q.categoria || '').toLowerCase().includes('mantenimiento');
       const defaultPrice = q.precio_aprobado_cop || q.estimado_cop || '';
       const statusBadgeCls =
         q.estado === 'APROBADA'
@@ -1331,6 +1337,10 @@ function renderAdminQuotes() {
           : q.estado === 'RECHAZADA'
             ? 'status-CANCELADA'
             : 'status-PENDIENTE_PAGO';
+
+      const showServiceSuffix =
+        q.servicio_nombre &&
+        q.servicio_nombre.toLowerCase() !== String(q.categoria || '').toLowerCase();
 
       return `
         <div class="admin-item">
@@ -1342,12 +1352,21 @@ function renderAdminQuotes() {
             <span class="status-badge ${statusBadgeCls}">${escapeHtml(q.estado)}</span>
           </div>
           <div style="font-size:0.84rem; margin-top:0.25rem;">
-            <strong>${escapeHtml(q.categoria)}</strong>${q.servicio_nombre ? ` · ${escapeHtml(q.servicio_nombre)}` : ''} ${q.media_id ? '· 📸 Con foto en WhatsApp' : ''}
+            <strong>${isMaint ? '🛠️ ' : ''}${escapeHtml(q.categoria)}</strong>${showServiceSuffix ? ` · ${escapeHtml(q.servicio_nombre)}` : ''} ${q.media_id ? '· 📸 Con foto en WhatsApp' : ''}
           </div>
+          ${
+            q.mantenimiento_para
+              ? `<div style="font-size:0.82rem; color:var(--pink-700); font-weight:700; margin-top:0.2rem;">🔧 Mantenimiento para: ${escapeHtml(q.mantenimiento_para)}</div>`
+              : ''
+          }
           <div style="font-size:0.82rem; color:#383e4c; margin-top:0.2rem;">${escapeHtml(q.descripcion_diseno)}</div>
           ${q.analisis_ia ? `<div style="font-size:0.78rem; color:#667085; margin-top:0.15rem;">🤖 IA: ${escapeHtml(q.analisis_ia)}</div>` : ''}
           <div style="font-size:0.78rem; margin-top:0.25rem; color:#505868;">
-            Sugerido Bot: <strong>${q.estimado_cop ? formatCOP(q.estimado_cop) : escapeHtml(q.estimado_rango || 'A valorar')}</strong>
+            ${
+              q.estimado_cop
+                ? `Sugerido Bot: <strong>${formatCOP(q.estimado_cop)}</strong>`
+                : `Valoración: <strong>${escapeHtml(isMaint ? 'Valor del mantenimiento a definir por Mamá' : q.estimado_rango || 'A valorar')}</strong>`
+            }
             ${q.precio_aprobado_cop ? ` · Aprobado Mamá: <strong style="color:#16794b;">${formatCOP(q.precio_aprobado_cop)}</strong>` : ''}
             ${q.fecha_tentativa ? ` · 🗓️ ${escapeHtml(q.fecha_tentativa)}` : ''}
           </div>
@@ -1355,7 +1374,7 @@ function renderAdminQuotes() {
             isPending
               ? `
                 <div class="form-row" style="margin-top:0.55rem; gap:0.5rem;">
-                  <input type="number" id="quotePrice_${safeCode}" class="form-control" min="5000" step="1000" value="${escapeHtml(defaultPrice)}" placeholder="Precio exacto COP (ej: 85000)" />
+                  <input type="number" id="quotePrice_${safeCode}" class="form-control" min="5000" step="1000" value="${escapeHtml(defaultPrice)}" placeholder="${isMaint ? 'Valor del mantenimiento COP (ej: 50000)' : 'Precio exacto COP (ej: 85000)'}" />
                   <input type="text" id="quoteNote_${safeCode}" class="form-control" placeholder="Nota opcional (ej: incluye retiro)" />
                 </div>
                 <div class="admin-item-actions" style="margin-top:0.5rem;">
@@ -1363,9 +1382,20 @@ function renderAdminQuotes() {
                   <button type="button" class="btn btn-danger-outline btn-sm" onclick="handleResolveQuote('${safeCode}', 'RECHAZAR')">❌ Rechazar</button>
                 </div>
               `
-              : q.nota_mama
-                ? `<div style="font-size:0.77rem; color:#667085; margin-top:0.25rem;">💬 Nota: ${escapeHtml(q.nota_mama)}</div>`
-                : ''
+              : `
+                ${q.nota_mama ? `<div style="font-size:0.77rem; color:#667085; margin-top:0.25rem;">💬 Nota: ${escapeHtml(q.nota_mama)}</div>` : ''}
+                ${
+                  isApproved && q.precio_aprobado_cop
+                    ? `
+                      <div class="admin-item-actions" style="margin-top:0.45rem;">
+                        <button type="button" class="btn btn-primary btn-sm" onclick="prefillManualBookingFromQuote('${safeCode}')">
+                          📅 Agendar Cita Manual con este Valor (${formatCOP(q.precio_aprobado_cop)})
+                        </button>
+                      </div>
+                    `
+                    : ''
+                }
+              `
           }
         </div>
       `;
@@ -1646,6 +1676,22 @@ function renderAdminPaymentBreakdown() {
   `;
 }
 
+function isMaintenanceServiceObj(srv) {
+  if (!srv) return false;
+  const cat = String(srv.categoria || '').trim().toLowerCase();
+  const nom = String(srv.nombre || '').trim().toLowerCase();
+  return cat === 'mantenimiento' || nom === 'mantenimiento';
+}
+
+function getMaintenanceServiceFromAdmin() {
+  return state.adminServicios.find((s) => isMaintenanceServiceObj(s)) || null;
+}
+
+function getManualMaintenanceSelectValue() {
+  const mantSrv = getMaintenanceServiceFromAdmin();
+  return mantSrv ? String(mantSrv.id) : 'MANTENIMIENTO';
+}
+
 function populateManualServiceDropdown() {
   const select = document.getElementById('manServicio');
   const fechaInput = document.getElementById('manFecha');
@@ -1654,33 +1700,236 @@ function populateManualServiceDropdown() {
   }
   if (!select) return;
 
-  const activos = state.adminServicios.filter((s) => s.activo === 1);
-  const lista = activos.length > 0 ? activos : state.adminServicios;
+  const mantSrv = getMaintenanceServiceFromAdmin();
+  const mantVal = mantSrv ? String(mantSrv.id) : 'MANTENIMIENTO';
+  const activos = state.adminServicios.filter((s) => s.activo === 1 && !isMaintenanceServiceObj(s));
+  const normales =
+    activos.length > 0
+      ? activos
+      : state.adminServicios.filter((s) => !isMaintenanceServiceObj(s));
   const currentVal = select.value;
 
-  select.innerHTML = lista
+  const mantOptionHtml = `
+    <option value="${escapeHtml(mantVal)}" data-price="0" data-maintenance="1">
+      🛠️ [Mantenimiento] Mantenimiento — Valor acordado en cotización
+    </option>
+  `;
+
+  const normalOptionsHtml = normales
     .map(
-      (s) => `
-      <option value="${s.id}" data-price="${s.precio_cop}">
+      (s, idx) => `
+      <option value="${s.id}" data-price="${s.precio_cop}" data-maintenance="0" ${idx === 0 ? 'selected' : ''}>
         [${escapeHtml(s.categoria || 'General')}] ${escapeHtml(s.nombre)} — ${formatCOP(s.precio_cop)}
       </option>
     `
     )
     .join('');
 
-  if (currentVal) select.value = currentVal;
-  onManualServiceChange();
+  select.innerHTML = mantOptionHtml + normalOptionsHtml;
+
+  const validValues = new Set(Array.from(select.options).map((o) => o.value));
+  if (currentVal && validValues.has(currentVal)) {
+    select.value = currentVal;
+    onManualServiceChange({ preserveMonto: true });
+  } else if (normales.length > 0) {
+    select.value = String(normales[0].id);
+    onManualServiceChange();
+  } else {
+    select.value = mantVal;
+    onManualServiceChange();
+  }
+
+  populateManualApprovedQuotesDropdown();
 }
 
-function onManualServiceChange() {
+function populateManualApprovedQuotesDropdown() {
+  const select = document.getElementById('manCotizacionSelect');
+  if (!select) return;
+
+  const currentVal = select.value;
+  const approved = (state.adminQuotes || []).filter(
+    (q) => q.estado === 'APROBADA' && Number(q.precio_aprobado_cop || 0) >= 1000
+  );
+
+  // Priorizar cotizaciones de mantenimiento arriba para acceso rápido
+  approved.sort((a, b) => {
+    const aMaint =
+      Boolean(a.mantenimiento_para) ||
+      String(a.categoria || '').toLowerCase().includes('mantenimiento')
+        ? 0
+        : 1;
+    const bMaint =
+      Boolean(b.mantenimiento_para) ||
+      String(b.categoria || '').toLowerCase().includes('mantenimiento')
+        ? 0
+        : 1;
+    return aMaint - bMaint;
+  });
+
+  if (approved.length === 0) {
+    select.innerHTML = `<option value="">— Sin cotizaciones aprobadas aún (ingresa el valor manual) —</option>`;
+    return;
+  }
+
+  select.innerHTML =
+    `<option value="">— Ingresar datos y valor manualmente —</option>` +
+    approved
+      .map((q) => {
+        const detalle = q.mantenimiento_para
+          ? `Mantenimiento: ${q.mantenimiento_para}`
+          : q.servicio_nombre || q.categoria;
+        return `<option value="${escapeHtml(q.code)}">${escapeHtml(q.code)} · ${escapeHtml(q.cliente_nombre)} · ${escapeHtml(detalle)} · ${formatCOP(q.precio_aprobado_cop)}</option>`;
+      })
+      .join('');
+
+  if (currentVal && approved.some((q) => q.code === currentVal)) {
+    select.value = currentVal;
+  }
+}
+
+function onManualServiceChange(options = {}) {
   const select = document.getElementById('manServicio');
   const montoInput = document.getElementById('manMonto');
+  const montoLabel = document.getElementById('manMontoLabel');
+  const montoHint = document.getElementById('manMontoHint');
+  const maintBox = document.getElementById('manMantenimientoBox');
   if (!select || !montoInput) return;
+
   const opt = select.options[select.selectedIndex];
+  const isMaint = Boolean(opt && opt.dataset.maintenance === '1');
   const price = opt ? Number(opt.dataset.price || 0) : 0;
-  if (price > 0) {
-    montoInput.value = String(price);
+
+  if (maintBox) {
+    maintBox.classList.toggle('hidden', !isMaint);
   }
+  if (montoHint) {
+    montoHint.classList.toggle('hidden', !isMaint);
+  }
+
+  if (isMaint) {
+    if (montoLabel) montoLabel.textContent = 'Valor Acordado en Cotización (COP)';
+    montoInput.placeholder = 'Ej: 50000 (valor acordado en cotización)';
+    if (!options.preserveMonto) {
+      montoInput.value = '';
+    }
+    populateManualApprovedQuotesDropdown();
+  } else {
+    if (montoLabel) montoLabel.textContent = 'Valor Recibido (COP)';
+    montoInput.placeholder = 'Ej: 120000';
+    if (!options.preserveMonto && price > 0) {
+      montoInput.value = String(price);
+    }
+    const detalleInput = document.getElementById('manDetalleMantenimiento');
+    const cotCodeInput = document.getElementById('manCotizacionCode');
+    const cotSelect = document.getElementById('manCotizacionSelect');
+    if (!options.preserveMonto) {
+      if (detalleInput) detalleInput.value = '';
+      if (cotCodeInput) cotCodeInput.value = '';
+      if (cotSelect) cotSelect.value = '';
+    }
+  }
+}
+
+function setManualMaintenanceDetail(text) {
+  const input = document.getElementById('manDetalleMantenimiento');
+  if (!input) return;
+  input.value = text;
+  document.querySelectorAll('#manMantenimientoBox .quick-tag-pill').forEach((btn) => {
+    btn.classList.toggle('active', btn.textContent.toLowerCase().includes(text.toLowerCase()));
+  });
+  const montoInput = document.getElementById('manMonto');
+  if (montoInput && !montoInput.value) {
+    montoInput.focus();
+  }
+}
+
+function onManualApprovedQuoteSelect() {
+  const select = document.getElementById('manCotizacionSelect');
+  const code = select ? select.value : '';
+  const cotCodeInput = document.getElementById('manCotizacionCode');
+  if (cotCodeInput) cotCodeInput.value = code;
+  if (!code) return;
+
+  const quote = (state.adminQuotes || []).find((q) => q.code === code);
+  if (!quote) return;
+
+  const nombreEl = document.getElementById('manNombre');
+  const telEl = document.getElementById('manTelefono');
+  const montoEl = document.getElementById('manMonto');
+  const detalleEl = document.getElementById('manDetalleMantenimiento');
+  const refEl = document.getElementById('manReferencia');
+
+  if (nombreEl && quote.cliente_nombre) nombreEl.value = quote.cliente_nombre;
+  if (telEl && quote.cliente_telefono) telEl.value = quote.cliente_telefono;
+  if (montoEl && quote.precio_aprobado_cop) montoEl.value = String(quote.precio_aprobado_cop);
+  if (detalleEl) {
+    detalleEl.value =
+      quote.mantenimiento_para ||
+      quote.servicio_nombre ||
+      quote.descripcion_diseno.slice(0, 80);
+  }
+  if (refEl && !refEl.value.trim()) {
+    refEl.value = `Cotización ${quote.code}`;
+  }
+}
+
+function prefillManualBookingFromQuote(code) {
+  const quote = (state.adminQuotes || []).find((q) => q.code === code);
+  if (!quote) return;
+
+  const isAllTab = document
+    .querySelector('.admin-subtab.active')
+    ?.dataset?.section === 'all';
+  if (!isAllTab) {
+    switchAdminSection('caja');
+  }
+
+  const srvSelect = document.getElementById('manServicio');
+  const isMaintQuote =
+    Boolean(quote.mantenimiento_para) ||
+    String(quote.categoria || '').toLowerCase().includes('mantenimiento');
+
+  if (srvSelect) {
+    const targetVal = isMaintQuote
+      ? getManualMaintenanceSelectValue()
+      : quote.servicio_id &&
+          Array.from(srvSelect.options).some((o) => o.value === String(quote.servicio_id))
+        ? String(quote.servicio_id)
+        : getManualMaintenanceSelectValue();
+    srvSelect.value = targetVal;
+    onManualServiceChange({ preserveMonto: true });
+  }
+
+  const nombreEl = document.getElementById('manNombre');
+  const telEl = document.getElementById('manTelefono');
+  const montoEl = document.getElementById('manMonto');
+  const detalleEl = document.getElementById('manDetalleMantenimiento');
+  const cotCodeEl = document.getElementById('manCotizacionCode');
+  const cotSelEl = document.getElementById('manCotizacionSelect');
+  const refEl = document.getElementById('manReferencia');
+
+  if (nombreEl) nombreEl.value = quote.cliente_nombre || '';
+  if (telEl) telEl.value = quote.cliente_telefono || '';
+  if (montoEl && quote.precio_aprobado_cop) {
+    montoEl.value = String(quote.precio_aprobado_cop);
+  }
+  if (detalleEl) {
+    detalleEl.value = quote.mantenimiento_para || (isMaintQuote ? quote.descripcion_diseno.slice(0, 80) : '');
+  }
+  if (cotCodeEl) cotCodeEl.value = quote.code;
+  if (cotSelEl) cotSelEl.value = quote.code;
+  if (refEl) {
+    refEl.value = `Cotización ${quote.code}`;
+  }
+
+  const secCaja = document.getElementById('adminSecCaja');
+  if (secCaja) {
+    secCaja.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    secCaja.classList.remove('pulse-highlight');
+    void secCaja.offsetWidth;
+    secCaja.classList.add('pulse-highlight');
+  }
+  document.getElementById('manFecha')?.focus();
 }
 
 function selectManualPaymentMethod(method) {
@@ -1696,17 +1945,32 @@ async function handleAdminManualBooking(event) {
   const btn = document.getElementById('btnSaveManualBooking');
   const nombre = document.getElementById('manNombre').value.trim();
   const telefono = document.getElementById('manTelefono').value.trim();
-  const servicioId = Number(document.getElementById('manServicio').value);
+  const srvSelect = document.getElementById('manServicio');
+  const rawServicioVal = srvSelect ? srvSelect.value : '';
+  const selectedOpt = srvSelect ? srvSelect.options[srvSelect.selectedIndex] : null;
+  const isMaint = Boolean(selectedOpt && selectedOpt.dataset.maintenance === '1');
+  const servicioIdPayload =
+    rawServicioVal === 'MANTENIMIENTO' ? 'MANTENIMIENTO' : Number(rawServicioVal);
   const montoTotal = Number(document.getElementById('manMonto').value);
   const fecha = document.getElementById('manFecha').value;
   const hora = document.getElementById('manHora').value || '10:00';
   const metodoPago = document.getElementById('manMetodoPago').value || 'EFECTIVO';
   const estado = document.getElementById('manEstado').value || 'CONFIRMADA';
   const referenciaPago = document.getElementById('manReferencia').value.trim();
+  const detalleServicio = isMaint
+    ? (document.getElementById('manDetalleMantenimiento')?.value || '').trim()
+    : '';
+  const cotizacionCode = (document.getElementById('manCotizacionCode')?.value || '').trim();
   const notificarWpp = Boolean(document.getElementById('manNotificarWpp')?.checked);
 
-  if (!nombre || !servicioId || !fecha || !hora) {
+  if (!nombre || !rawServicioVal || !fecha || !hora) {
     alert('Completa el nombre, servicio, fecha y hora.');
+    return;
+  }
+
+  if (isMaint && (!Number.isFinite(montoTotal) || montoTotal < 1000)) {
+    alert('Ingresa el valor acordado en la cotización para el mantenimiento (mínimo $1.000 COP).');
+    document.getElementById('manMonto')?.focus();
     return;
   }
 
@@ -1723,12 +1987,14 @@ async function handleAdminManualBooking(event) {
       body: JSON.stringify({
         cliente_nombre: nombre,
         cliente_telefono: telefono,
-        servicio_id: servicioId,
+        servicio_id: servicioIdPayload,
         monto_total: montoTotal,
         fecha_hora_inicio: `${fecha}T${hora}:00-05:00`,
         metodo_pago: metodoPago,
         estado,
         referencia_pago: referenciaPago,
+        detalle_servicio: detalleServicio || undefined,
+        cotizacion_code: cotizacionCode || undefined,
         notificar_whatsapp: notificarWpp,
       }),
     });
@@ -1740,6 +2006,12 @@ async function handleAdminManualBooking(event) {
     document.getElementById('adminManualBookingForm').reset();
     document.getElementById('manFecha').value = fecha;
     document.getElementById('manHora').value = '10:00';
+    const cotCodeEl = document.getElementById('manCotizacionCode');
+    if (cotCodeEl) cotCodeEl.value = '';
+    document
+      .querySelectorAll('#manMantenimientoBox .quick-tag-pill')
+      .forEach((p) => p.classList.remove('active'));
+    onManualServiceChange();
     selectManualPaymentMethod(metodoPago);
     alert(`✅ Ingreso registrado correctamente (${metodoPago} · ${formatCOP(data.monto_total)}).`);
     await loadAdminData();
@@ -1877,6 +2149,12 @@ function getBogotaHourAndYmd(isoString) {
   return { hour, ymd, hhmm };
 }
 
+function extractMaintenanceNoteFromCita(cita) {
+  const tx = String(cita?.wompi_transaction_id || '').trim();
+  const match = tx.match(/(?:^|·\s*)Mant:\s*([^·]+)/i);
+  return match ? match[1].trim() : '';
+}
+
 function renderAdminTurnosPorJornada() {
   const board = document.getElementById('adminShiftsBoard');
   if (!board) return;
@@ -1924,6 +2202,10 @@ function renderAdminTurnosPorJornada() {
               .map((c) => {
                 const reembolso80 = c.monto_reembolso_80 || Math.round(c.monto_total * 0.8);
                 const payInfo = classifyPaymentMethod(c.metodo_pago);
+                const mantDetalle = extractMaintenanceNoteFromCita(c);
+                const srvLabel = mantDetalle
+                  ? `${c.servicio_nombre || 'Mantenimiento'} (${mantDetalle})`
+                  : c.servicio_nombre || 'Servicio';
                 const waPhone = String(c.cliente_telefono || '').replace(/\D/g, '');
                 const waUrl =
                   waPhone && waPhone !== '0000000000'
@@ -1935,7 +2217,7 @@ function renderAdminTurnosPorJornada() {
                       <span class="ticket-time-pill">🗓️ ${escapeHtml(c._ymd)} · ⏰ ${escapeHtml(c._hhmm)}</span>
                       <span class="status-badge status-${escapeHtml(c.estado)}">${escapeHtml(c.estado)}</span>
                     </div>
-                    <div style="font-weight:700; margin-top:0.25rem;">💇‍♀️ ${escapeHtml(c.servicio_nombre || 'Servicio')}</div>
+                    <div style="font-weight:700; margin-top:0.25rem;">${mantDetalle ? '🛠️' : '💇‍♀️'} ${escapeHtml(srvLabel)}</div>
                     <div>👤 ${escapeHtml(c.cliente_nombre)} ${
                       waUrl !== '#'
                         ? `· <a href="${escapeHtml(waUrl)}" target="_blank" rel="noopener" style="color:#157347; font-weight:700; text-decoration:none;">📲 ${escapeHtml(c.cliente_telefono)}</a>`
@@ -1984,6 +2266,10 @@ function renderAdminCitas() {
       const reembolso80 = c.monto_reembolso_80 || Math.round(c.monto_total * 0.8);
       const retencion20 = c.monto_total - reembolso80;
       const payInfo = classifyPaymentMethod(c.metodo_pago);
+      const mantDetalle = extractMaintenanceNoteFromCita(c);
+      const srvLabel = mantDetalle
+        ? `${c.servicio_nombre || 'Mantenimiento'} (${mantDetalle})`
+        : c.servicio_nombre || 'Servicio';
       const isPendingCash = c.estado === 'PENDIENTE_APROBACION' || Boolean(c.es_solicitud_efectivo);
       const canCancel = c.estado === 'CONFIRMADA' || c.estado === 'PENDIENTE_PAGO';
       const canConfirmManual = c.estado === 'PENDIENTE_PAGO' && !isPendingCash;
@@ -1998,7 +2284,7 @@ function renderAdminCitas() {
               <span class="status-badge status-${escapeHtml(isPendingCash ? 'PENDIENTE_APROBACION' : c.estado)}">${escapeHtml(isPendingCash ? 'POR APROBAR' : c.estado)}</span>
             </div>
           </div>
-          <div>💇‍♀️ <strong>${escapeHtml(c.servicio_nombre || 'Servicio')}</strong> · 🗓️ ${escapeHtml(formatDateTimeLocal(c.fecha_hora_inicio))}</div>
+          <div>${mantDetalle ? '🛠️' : '💇‍♀️'} <strong>${escapeHtml(srvLabel)}</strong> · 🗓️ ${escapeHtml(formatDateTimeLocal(c.fecha_hora_inicio))}</div>
           <div>💳 Total (100%): <strong>${formatCOP(c.monto_total)}</strong> | Retención (20%): <strong>${formatCOP(retencion20)}</strong> | Reembolso (80%): <strong style="color:#185170;">${formatCOP(reembolso80)}</strong></div>
           <div style="font-size:0.76rem; color:#687082;">Ref: <code>${escapeHtml(c.wompi_reference || 'N/A')}</code> · Nota/Tx: <code>${escapeHtml(c.wompi_transaction_id || 'Pendiente')}</code></div>
           <div class="admin-item-actions">
@@ -2112,26 +2398,37 @@ function renderAdminServices() {
 
   container.innerHTML = state.adminServicios
     .map((s) => {
+      const isMaint = isMaintenanceServiceObj(s);
       const reembolso80 = Math.round(s.precio_cop * 0.8);
       return `
-        <div class="admin-item" style="opacity:${s.activo ? '1' : '0.6'}">
+        <div class="admin-item" style="opacity:${isMaint || s.activo ? '1' : '0.6'}">
           <div class="admin-item-header">
             <div>
               <span class="service-cat-tag">${escapeHtml(s.categoria || 'General')}</span>
-              <strong>${escapeHtml(s.nombre)}</strong>
+              <strong>${isMaint ? '🛠️ ' : ''}${escapeHtml(s.nombre)}</strong>
             </div>
-            <strong>${formatCOP(s.precio_cop)} (${s.duracion_minutos} min)</strong>
+            <strong>${isMaint && s.precio_cop <= 0 ? 'Valor según cotización' : formatCOP(s.precio_cop)} (${s.duracion_minutos} min)</strong>
           </div>
           <div style="font-size:0.8rem; color:#687082;">${escapeHtml(s.descripcion)}</div>
           <div style="font-size:0.76rem; margin-top:0.25rem;">
-            Estado: <strong>${s.activo ? 'Activo' : 'Inactivo'}</strong> · Reembolso 80%: ${formatCOP(reembolso80)}
+            ${
+              isMaint && s.precio_cop <= 0
+                ? 'Estado: <strong>🛠️ Servicio Interno (Citas manuales & Cotizador)</strong>'
+                : `Estado: <strong>${s.activo ? 'Activo' : 'Inactivo'}</strong> · Reembolso 80%: ${formatCOP(reembolso80)}`
+            }
           </div>
-          <div class="admin-item-actions">
-            <button type="button" class="btn btn-secondary btn-sm" onclick="startEditService(${s.id})">✏️ Editar</button>
-            <button type="button" class="btn btn-danger-outline btn-sm" onclick="toggleServiceActive(${s.id}, ${s.activo ? 0 : 1})">
-              ${s.activo ? 'Desactivar' : 'Activar'}
-            </button>
-          </div>
+          ${
+            isMaint && s.precio_cop <= 0
+              ? ''
+              : `
+                <div class="admin-item-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="startEditService(${s.id})">✏️ Editar</button>
+                  <button type="button" class="btn btn-danger-outline btn-sm" onclick="toggleServiceActive(${s.id}, ${s.activo ? 0 : 1})">
+                    ${s.activo ? 'Desactivar' : 'Activar'}
+                  </button>
+                </div>
+              `
+          }
         </div>
       `;
     })
@@ -2396,8 +2693,13 @@ function renderOcrDrafts() {
     importBtn.textContent = `✅ Guardar ${selectedCount} Cita(s) en Agenda y Subir a Notion`;
   }
 
-  const activos = state.adminServicios.filter((s) => s.activo === 1);
-  const srvLista = activos.length > 0 ? activos : state.adminServicios;
+  const mantSrv = getMaintenanceServiceFromAdmin();
+  const mantVal = mantSrv ? String(mantSrv.id) : 'MANTENIMIENTO';
+  const activos = state.adminServicios.filter((s) => s.activo === 1 && !isMaintenanceServiceObj(s));
+  const srvLista =
+    activos.length > 0
+      ? activos
+      : state.adminServicios.filter((s) => !isMaintenanceServiceObj(s));
 
   container.innerHTML = state.ocrDrafts
     .map((draft, idx) => {
@@ -2408,12 +2710,18 @@ function renderOcrDrafts() {
             ? '<span class="status-badge status-REEMBOLSO_MANUAL_PENDIENTE">🔴 Revisar</span>'
             : '<span class="status-badge status-PENDIENTE_APROBACION">🟡 Verificar</span>';
 
-      const srvOptions = srvLista
-        .map(
-          (s) =>
-            `<option value="${s.id}" ${Number(s.id) === Number(draft.servicio_id) ? 'selected' : ''}>[${escapeHtml(s.categoria || 'General')}] ${escapeHtml(s.nombre)} (${formatCOP(s.precio_cop)})</option>`
-        )
-        .join('');
+      const isDraftMaint =
+        String(draft.servicio_id) === mantVal ||
+        String(draft.servicio_id).toUpperCase() === 'MANTENIMIENTO';
+      const mantOption = `<option value="${escapeHtml(mantVal)}" ${isDraftMaint ? 'selected' : ''}>🛠️ [Mantenimiento] Mantenimiento (Valor acordado)</option>`;
+      const srvOptions =
+        mantOption +
+        srvLista
+          .map(
+            (s) =>
+              `<option value="${s.id}" ${!isDraftMaint && Number(s.id) === Number(draft.servicio_id) ? 'selected' : ''}>[${escapeHtml(s.categoria || 'General')}] ${escapeHtml(s.nombre)} (${formatCOP(s.precio_cop)})</option>`
+          )
+          .join('');
 
       return `
         <div class="ocr-draft-card ${draft.selected ? '' : 'ocr-draft-dimmed'}">
@@ -2458,8 +2766,8 @@ function renderOcrDrafts() {
               <select class="form-control" onchange="updateOcrDraftService(${idx}, this.value)">${srvOptions}</select>
             </div>
             <div class="form-group" style="margin-bottom:0.55rem;">
-              <label>Valor (COP)</label>
-              <input type="number" class="form-control" min="1000" step="1000" value="${Number(draft.monto_cop || 0)}" onchange="updateOcrDraftField(${idx}, 'monto_cop', Number(this.value))" />
+              <label>${isDraftMaint ? 'Valor Acordado (COP)' : 'Valor (COP)'}</label>
+              <input type="number" class="form-control" min="1000" step="1000" value="${Number(draft.monto_cop || 0) || ''}" placeholder="${isDraftMaint ? 'Valor cotizado' : 'Ej: 45000'}" onchange="updateOcrDraftField(${idx}, 'monto_cop', Number(this.value))" />
             </div>
           </div>
           <div class="form-row">
@@ -2474,7 +2782,7 @@ function renderOcrDrafts() {
             </div>
             <div class="form-group" style="margin-bottom:0.2rem;">
               <label>Notas (se guardan en Notion)</label>
-              <input type="text" class="form-control" value="${escapeHtml(draft.notas)}" placeholder="Ej: Abonó $20.000 / Diseño francés" onchange="updateOcrDraftField(${idx}, 'notas', this.value)" />
+              <input type="text" class="form-control" value="${escapeHtml(draft.notas)}" placeholder="${isDraftMaint ? 'Ej: Mant. uñas acrílicas / Cotización' : 'Ej: Abonó $20.000 / Diseño francés'}" onchange="updateOcrDraftField(${idx}, 'notas', this.value)" />
             </div>
           </div>
         </div>
@@ -2493,12 +2801,18 @@ function updateOcrDraftField(idx, field, value) {
 
 function updateOcrDraftService(idx, newSrvId) {
   if (!state.ocrDrafts[idx]) return;
-  const idNum = Number(newSrvId);
-  state.ocrDrafts[idx].servicio_id = idNum;
-  const srv = state.adminServicios.find((s) => Number(s.id) === idNum);
-  if (srv && (!state.ocrDrafts[idx].monto_cop || state.ocrDrafts[idx].monto_cop < 1000)) {
-    state.ocrDrafts[idx].monto_cop = srv.precio_cop;
+  const isMaintVal =
+    String(newSrvId).toUpperCase() === 'MANTENIMIENTO' ||
+    String(newSrvId) === getManualMaintenanceSelectValue();
+  state.ocrDrafts[idx].servicio_id =
+    String(newSrvId).toUpperCase() === 'MANTENIMIENTO' ? 'MANTENIMIENTO' : Number(newSrvId);
+  if (!isMaintVal) {
+    const srv = state.adminServicios.find((s) => Number(s.id) === Number(newSrvId));
+    if (srv && srv.precio_cop >= 1000 && (!state.ocrDrafts[idx].monto_cop || state.ocrDrafts[idx].monto_cop < 1000)) {
+      state.ocrDrafts[idx].monto_cop = srv.precio_cop;
+    }
   }
+  renderOcrDrafts();
 }
 
 function removeOcrDraft(idx) {
@@ -2507,7 +2821,9 @@ function removeOcrDraft(idx) {
 }
 
 function addEmptyOcrRow() {
-  const firstSrv = state.adminServicios.find((s) => s.activo === 1) || state.adminServicios[0];
+  const firstSrv =
+    state.adminServicios.find((s) => s.activo === 1 && !isMaintenanceServiceObj(s)) ||
+    state.adminServicios[0];
   state.ocrDrafts.push({
     _uid: `manual_${Date.now()}`,
     selected: true,
@@ -2610,11 +2926,18 @@ async function handleOcrBulkImport() {
 // ============================================================================
 // 6. ASISTENTE IA HÍBRIDO EN LA WEB & COTIZADOR DE UÑAS / CABELLO (AVISO A MAMÁ)
 // ============================================================================
-function openConciergeModal(initialTab = 'cotizar') {
+function openConciergeModal(initialTab = 'cotizar', preselectCategory = '') {
   const modal = document.getElementById('conciergeModal');
   if (modal) {
     modal.classList.remove('hidden');
     switchConciergeTab(initialTab);
+    if (preselectCategory) {
+      const catEl = document.getElementById('quoteCategoria');
+      if (catEl) {
+        catEl.value = preselectCategory;
+        onQuoteCategoryChange();
+      }
+    }
   }
 }
 
@@ -2631,13 +2954,72 @@ function switchConciergeTab(tab) {
   document.getElementById('conciergePaneChat')?.classList.toggle('hidden', isQuote);
 }
 
+function onQuoteCategoryChange() {
+  const catEl = document.getElementById('quoteCategoria');
+  const maintGroup = document.getElementById('quoteMantenimientoGroup');
+  const maintTipo = document.getElementById('quoteMantenimientoTipo');
+  const descLabel = document.getElementById('quoteDescripcionLabel');
+  const descInput = document.getElementById('quoteDescripcion');
+  if (!catEl) return;
+
+  const isMaint = String(catEl.value || '').toLowerCase().includes('mantenimiento');
+  if (maintGroup) maintGroup.classList.toggle('hidden', !isMaint);
+  if (maintTipo) {
+    maintTipo.required = isMaint;
+    if (!isMaint) maintTipo.value = '';
+  }
+
+  onQuoteMaintenanceTypeChange();
+
+  if (descLabel) {
+    descLabel.textContent = isMaint
+      ? 'Cuéntanos cómo está actualmente para darte el valor exacto'
+      : 'Describe tu diseño o cabello';
+  }
+  if (descInput) {
+    descInput.placeholder = isMaint
+      ? 'Ej: Me hice uñas acrílicas hace 25 días, se me partió 1 uña y quiero cambiar el tono a francés... o retoque de keratina en raíz'
+      : 'Ej: Cabello a media espalda castaño oscuro, quiero balayage tono caramelo... o uñas acrílicas #3 con diseño francés y brillos';
+  }
+}
+
+function onQuoteMaintenanceTypeChange() {
+  const catEl = document.getElementById('quoteCategoria');
+  const maintTipo = document.getElementById('quoteMantenimientoTipo');
+  const otroWrap = document.getElementById('quoteMantenimientoOtroWrap');
+  const otroInput = document.getElementById('quoteMantenimientoOtro');
+  const isMaint = Boolean(catEl && String(catEl.value || '').toLowerCase().includes('mantenimiento'));
+  const isOtro = isMaint && maintTipo?.value === 'Otro';
+
+  if (otroWrap) otroWrap.classList.toggle('hidden', !isOtro);
+  if (otroInput) {
+    otroInput.required = isOtro;
+    if (!isOtro) otroInput.value = '';
+  }
+}
+
 async function handleQuoteSubmit(event) {
   event.preventDefault();
   const btn = document.getElementById('btnQuoteSubmit');
   const box = document.getElementById('quoteResultBox');
 
+  const categoria = document.getElementById('quoteCategoria').value;
+  const isMaint = String(categoria || '').toLowerCase().includes('mantenimiento');
+  let mantenimientoPara = '';
+  if (isMaint) {
+    const tipo = (document.getElementById('quoteMantenimientoTipo')?.value || '').trim();
+    const otro = (document.getElementById('quoteMantenimientoOtro')?.value || '').trim();
+    mantenimientoPara = tipo === 'Otro' ? otro : tipo;
+    if (!mantenimientoPara) {
+      box.classList.remove('hidden');
+      box.innerHTML = `<div class="alert-error">Por favor especifica para qué servicio es el mantenimiento.</div>`;
+      return;
+    }
+  }
+
   const payload = {
-    categoria: document.getElementById('quoteCategoria').value,
+    categoria,
+    mantenimiento_para: isMaint ? mantenimientoPara : undefined,
     cliente_nombre: document.getElementById('quoteNombre').value.trim(),
     cliente_telefono: document.getElementById('quoteTelefono').value.trim(),
     descripcion_diseno: document.getElementById('quoteDescripcion').value.trim(),
@@ -2660,12 +3042,13 @@ async function handleQuoteSubmit(event) {
     }
 
     document.getElementById('quoteForm').reset();
+    onQuoteCategoryChange();
     box.classList.remove('hidden');
     box.innerHTML = `
       <strong>✨ ¡Cotización enviada con éxito!</strong>
       <p style="margin-top:0.35rem;">${escapeHtml(data.mensaje)}</p>
       <p style="margin-top:0.3rem; font-size:0.8rem;">💰 <strong>${escapeHtml(data.estimado_orientativo)}</strong></p>
-      <p style="margin-top:0.35rem; font-size:0.78rem;">¿Tienes foto de inspiración? Puedes enviarla directo a nuestro WhatsApp: <a href="https://wa.me/573124597896" target="_blank" rel="noopener" style="color:var(--pink-700); font-weight:700;">+57 312 459 7896</a></p>
+      <p style="margin-top:0.35rem; font-size:0.78rem;">¿Tienes foto actual o de inspiración? Puedes enviarla directo a nuestro WhatsApp: <a href="https://wa.me/573124597896" target="_blank" rel="noopener" style="color:var(--pink-700); font-weight:700;">+57 312 459 7896</a></p>
     `;
   } catch (err) {
     box.classList.remove('hidden');

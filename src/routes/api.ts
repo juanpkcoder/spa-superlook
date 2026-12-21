@@ -4,6 +4,7 @@ import {
   CitaConServicioRow,
   Env,
   formatCOP,
+  isMaintenanceService,
   isPendingCashApprovalCita,
   MODALIDAD_ATENCION_RESERVA,
   NOMBRE_OFICIAL_NEGOCIO,
@@ -21,6 +22,7 @@ import {
 } from '../services/gemini-bot';
 import {
   createQuoteAndNotifyAdmin,
+  ensureMaintenanceService,
   listQuotes,
   resolveQuoteAndNotifyClient,
 } from '../services/quotes';
@@ -245,6 +247,7 @@ apiRoutes.post('/cotizaciones', async (c) => {
     cliente_nombre?: string;
     cliente_telefono?: string;
     categoria?: string;
+    mantenimiento_para?: string;
     descripcion_diseno?: string;
     fecha_tentativa?: string;
   };
@@ -258,40 +261,68 @@ apiRoutes.post('/cotizaciones', async (c) => {
   const clienteNombre = (body.cliente_nombre || '').trim();
   const clienteTelefono = (body.cliente_telefono || '').replace(/\D/g, '');
   const categoria = (body.categoria || 'Diseño Personalizado').trim();
+  const mantenimientoPara = (body.mantenimiento_para || '').trim();
   const descripcionDiseno = (body.descripcion_diseno || '').trim();
   const fechaTentativa = (body.fecha_tentativa || '').trim();
+  const isMaintenanceQuote = categoria.toLowerCase().includes('mantenimiento');
 
   if (!clienteNombre || !clienteTelefono || !descripcionDiseno) {
     return c.json(
       {
         ok: false,
-        error: 'Nombre, WhatsApp y descripción del diseño/cabello son obligatorios.',
+        error: 'Nombre, WhatsApp y descripción de tu solicitud son obligatorios.',
       },
       400
     );
   }
 
-  // Buscar rango orientativo en el catálogo activo según la categoría
-  const { results: srvList } = await c.env.DB.prepare(
-    'SELECT id, categoria, nombre, precio_cop FROM servicios WHERE activo = 1 ORDER BY precio_cop ASC'
-  ).all<Pick<ServicioRow, 'id' | 'categoria' | 'nombre' | 'precio_cop'>>();
+  if (isMaintenanceQuote && !mantenimientoPara) {
+    return c.json(
+      {
+        ok: false,
+        error: 'Por favor especifica para qué servicio es el mantenimiento.',
+      },
+      400
+    );
+  }
 
-  const catLower = categoria.toLowerCase();
-  const matched = (srvList || []).filter(
-    (s) =>
-      (s.categoria || '').toLowerCase().includes(catLower.split(' ')[0]) ||
-      s.nombre.toLowerCase().includes(catLower.split(' ')[0])
-  );
-  const refList = matched.length > 0 ? matched : srvList || [];
   let estimadoOrientativo = 'Cotización personalizada según valoración de nuestra especialista';
-  let baseServicio = refList[0];
-  if (refList.length > 0) {
-    const minP = refList[0].precio_cop;
-    const maxP = refList[refList.length - 1].precio_cop;
+  let baseServicioId: number | undefined;
+  let baseServicioNombre: string | undefined;
+  let estimadoCop: number | undefined;
+
+  if (isMaintenanceQuote) {
+    const mantSrv = await ensureMaintenanceService(c.env.DB);
+    baseServicioId = mantSrv.id;
+    baseServicioNombre = `Mantenimiento (${mantenimientoPara})`;
+    estimadoCop = undefined;
     estimadoOrientativo =
-      minP === maxP
-        ? `Base referencial desde ${formatCOP(minP)}`
-        : `Referencia en catálogo entre ${formatCOP(minP)} y ${formatCOP(maxP)}`;
+      'Valor personalizado según valoración de nuestra especialista (te confirmaremos el precio exacto por WhatsApp)';
+  } else {
+    // Buscar rango orientativo en el catálogo activo según la categoría
+    const { results: srvList } = await c.env.DB.prepare(
+      'SELECT id, categoria, nombre, precio_cop FROM servicios WHERE activo = 1 ORDER BY precio_cop ASC'
+    ).all<Pick<ServicioRow, 'id' | 'categoria' | 'nombre' | 'precio_cop'>>();
+
+    const catLower = categoria.toLowerCase();
+    const matched = (srvList || []).filter(
+      (s) =>
+        (s.categoria || '').toLowerCase().includes(catLower.split(' ')[0]) ||
+        s.nombre.toLowerCase().includes(catLower.split(' ')[0])
+    );
+    const refList = matched.length > 0 ? matched : srvList || [];
+    const baseServicio = refList[0];
+    baseServicioId = baseServicio?.id;
+    baseServicioNombre = baseServicio?.nombre;
+    estimadoCop = baseServicio?.precio_cop;
+    if (refList.length > 0) {
+      const minP = refList[0].precio_cop;
+      const maxP = refList[refList.length - 1].precio_cop;
+      estimadoOrientativo =
+        minP === maxP
+          ? `Base referencial desde ${formatCOP(minP)}`
+          : `Referencia en catálogo entre ${formatCOP(minP)} y ${formatCOP(maxP)}`;
+    }
   }
 
   const quote = await createQuoteAndNotifyAdmin(c.env, {
@@ -299,10 +330,11 @@ apiRoutes.post('/cotizaciones', async (c) => {
     clienteNombre,
     clienteTelefono,
     categoria,
-    servicioId: baseServicio?.id,
-    servicioNombre: baseServicio?.nombre,
+    mantenimientoPara: isMaintenanceQuote ? mantenimientoPara : undefined,
+    servicioId: baseServicioId,
+    servicioNombre: baseServicioNombre,
     descripcionDiseno,
-    estimadoCop: baseServicio?.precio_cop,
+    estimadoCop,
     estimadoRango: estimadoOrientativo,
     fechaTentativa,
   });
@@ -313,9 +345,10 @@ apiRoutes.post('/cotizaciones', async (c) => {
     clienteTelefono,
     `✨ *¡Hola ${clienteNombre}! Recibimos tu solicitud de cotización (${quote.code}) en ${NOMBRE_OFICIAL_NEGOCIO}* 🌸\n\n` +
       `• *Categoría:* ${categoria}\n` +
+      (isMaintenanceQuote ? `• *Mantenimiento para:* ${mantenimientoPara}\n` : '') +
       `• *Tu solicitud:* ${descripcionDiseno}\n` +
       `• *Referencia:* ${estimadoOrientativo}\n\n` +
-      `Ya le enviamos el aviso a nuestra especialista para confirmarte el valor exacto y ayudarte a agendar tu turno. Si tienes una foto de inspiración, ¡envíala aquí mismo por este chat y la analizamos al instante! 📸💅💇‍♀️`
+      `Ya le enviamos el aviso a nuestra especialista para confirmarte el valor exacto y ayudarte a agendar tu turno. Si tienes una foto actual o de inspiración, ¡envíala aquí mismo por este chat y la revisamos al instante! 📸💅💇‍♀️`
   ).catch(() => {});
 
   return c.json(
@@ -1095,12 +1128,14 @@ apiRoutes.post('/admin/citas', async (c) => {
   let body: {
     cliente_nombre?: string;
     cliente_telefono?: string;
-    servicio_id?: number;
+    servicio_id?: number | string;
     fecha_hora_inicio?: string;
     metodo_pago?: string;
     estado?: string;
     monto_total?: number;
     referencia_pago?: string;
+    detalle_servicio?: string;
+    cotizacion_code?: string;
     notificar_whatsapp?: boolean;
   };
 
@@ -1112,14 +1147,20 @@ apiRoutes.post('/admin/citas', async (c) => {
 
   const clienteNombre = (body.cliente_nombre || '').trim();
   const clienteTelefono = (body.cliente_telefono || '').replace(/\D/g, '') || '0000000000';
-  const servicioId = Number(body.servicio_id);
+  const rawServicioId = body.servicio_id;
+  const isMaintenanceToken =
+    typeof rawServicioId === 'string' &&
+    rawServicioId.trim().toUpperCase() === 'MANTENIMIENTO';
+  const servicioId = isMaintenanceToken ? -1 : Number(rawServicioId);
   const fechaHoraInicioRaw = (body.fecha_hora_inicio || '').trim();
   const metodoPagoRaw = (body.metodo_pago || 'EFECTIVO').trim().toUpperCase();
   const metodosPermitidos = ['EFECTIVO', 'QR', 'TRANSFERENCIA', 'BOLD', 'WOMPI'];
   const metodoPago = metodosPermitidos.includes(metodoPagoRaw) ? metodoPagoRaw : 'EFECTIVO';
   const estado = body.estado === 'PENDIENTE_PAGO' ? 'PENDIENTE_PAGO' : 'CONFIRMADA';
+  const detalleServicio = (body.detalle_servicio || '').trim();
+  const cotizacionCode = (body.cotizacion_code || '').trim().toUpperCase();
 
-  if (!clienteNombre || !servicioId || !fechaHoraInicioRaw) {
+  if (!clienteNombre || (!isMaintenanceToken && !servicioId) || !fechaHoraInicioRaw) {
     return c.json(
       {
         ok: false,
@@ -1129,11 +1170,13 @@ apiRoutes.post('/admin/citas', async (c) => {
     );
   }
 
-  const servicio = await c.env.DB.prepare(
-    'SELECT id, categoria, nombre, duracion_minutos, precio_cop FROM servicios WHERE id = ?1'
-  )
-    .bind(servicioId)
-    .first<ServicioRow>();
+  const servicio = isMaintenanceToken
+    ? await ensureMaintenanceService(c.env.DB)
+    : await c.env.DB.prepare(
+        'SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop, activo FROM servicios WHERE id = ?1'
+      )
+        .bind(servicioId)
+        .first<ServicioRow>();
 
   if (!servicio) {
     return c.json({ ok: false, error: 'Servicio no encontrado.' }, 404);
@@ -1150,6 +1193,17 @@ apiRoutes.post('/admin/citas', async (c) => {
   ).toISOString();
 
   const montoCustom = Number(body.monto_total);
+  const isMaintSrv = isMaintenanceService(servicio) || servicio.precio_cop <= 0;
+  if (isMaintSrv && (!Number.isFinite(montoCustom) || montoCustom < 1000)) {
+    return c.json(
+      {
+        ok: false,
+        error:
+          'Para Mantenimiento debes ingresar el valor acordado en la cotización (mínimo $1.000 COP).',
+      },
+      400
+    );
+  }
   const montoTotal =
     Number.isFinite(montoCustom) && montoCustom > 0 ? Math.round(montoCustom) : servicio.precio_cop;
   const montoReembolso80 = Math.round(montoTotal * 0.8);
@@ -1164,7 +1218,23 @@ apiRoutes.post('/admin/citas', async (c) => {
           ? 'TRF'
           : 'MAN';
   const wompiReference = `${refPrefix}-${citaId.slice(0, 8).toUpperCase()}-${Date.now().toString(36).toUpperCase()}`;
-  const txId = (body.referencia_pago || '').trim() || `MANUAL-${metodoPago}`;
+
+  const servicioDisplayName = detalleServicio
+    ? `${servicio.nombre} (${detalleServicio})`
+    : servicio.nombre;
+  const notaParts: string[] = [];
+  if (detalleServicio) {
+    notaParts.push(`Mant: ${detalleServicio}`);
+  }
+  if (cotizacionCode) {
+    notaParts.push(`Cot: ${cotizacionCode}`);
+  }
+  const refInput = (body.referencia_pago || '').trim();
+  if (refInput) {
+    notaParts.push(refInput);
+  }
+  const notasCombinadas = notaParts.join(' · ');
+  const txId = notasCombinadas || `MANUAL-${metodoPago}`;
 
   await c.env.DB.prepare(
     `INSERT INTO citas (
@@ -1209,7 +1279,7 @@ apiRoutes.post('/admin/citas', async (c) => {
     cliente_nombre: clienteNombre,
     cliente_telefono: clienteTelefono,
     servicio_id: servicio.id,
-    servicio_nombre: servicio.nombre,
+    servicio_nombre: servicioDisplayName,
     servicio_categoria: servicio.categoria,
     fecha_hora_inicio: fechaHoraInicio,
     fecha_hora_fin: fechaHoraFin,
@@ -1225,7 +1295,7 @@ apiRoutes.post('/admin/citas', async (c) => {
   };
 
   const manualTasks: Array<Promise<unknown>> = [
-    syncCitaToNotion(c.env, citaNotionManual, 'Panel Mamá'),
+    syncCitaToNotion(c.env, citaNotionManual, 'Panel Mamá', notasCombinadas || undefined),
   ];
 
   if (body.notificar_whatsapp && clienteTelefono !== '0000000000') {
@@ -1241,7 +1311,7 @@ apiRoutes.post('/admin/citas', async (c) => {
     const msg =
       `✅ *${NOMBRE_OFICIAL_NEGOCIO} - Reserva ${estado === 'CONFIRMADA' ? 'Confirmada' : 'Agendada'}*\n\n` +
       `Hola *${clienteNombre}*, registramos tu turno:\n` +
-      `• *Servicio:* ${servicio.nombre}\n` +
+      `• *Servicio:* ${servicioDisplayName}\n` +
       `• *Fecha/Hora:* ${formatBogotaDateTimeReadable(fechaHoraInicio)}\n` +
       `• *Valor:* ${formatCOP(montoTotal)} (${labelMetodo})\n` +
       `• *Tu ticket privado:* ${citaManageUrl}\n\n` +
@@ -1474,9 +1544,19 @@ apiRoutes.get('/admin/servicios', async (c) => {
     'SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop, activo FROM servicios ORDER BY categoria ASC, id ASC'
   ).all<ServicioRow>();
 
+  const servicios = [...(results || [])];
+  if (!servicios.some((s) => isMaintenanceService(s))) {
+    try {
+      const mant = await ensureMaintenanceService(c.env.DB);
+      servicios.push(mant);
+    } catch {
+      // Continuar sin bloquear el panel si la BD aún no permite escritura
+    }
+  }
+
   return c.json({
     ok: true,
-    servicios: results || [],
+    servicios,
   });
 });
 
@@ -2089,7 +2169,7 @@ apiRoutes.post('/admin/citas/importar-lote', async (c) => {
     citas?: Array<{
       cliente_nombre?: string;
       cliente_telefono?: string;
-      servicio_id?: number;
+      servicio_id?: number | string;
       fecha_ymd?: string;
       hora_hhmm?: string;
       monto_cop?: number;
@@ -2111,9 +2191,17 @@ apiRoutes.post('/admin/citas/importar-lote', async (c) => {
   }
 
   const { results: srvRows } = await c.env.DB.prepare(
-    'SELECT id, categoria, nombre, duracion_minutos, precio_cop FROM servicios ORDER BY activo DESC, id ASC'
+    'SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop, activo FROM servicios ORDER BY activo DESC, id ASC'
   ).all<ServicioRow>();
-  const srvList = srvRows || [];
+  const srvList = [...(srvRows || [])];
+  if (!srvList.some((s) => isMaintenanceService(s))) {
+    try {
+      const mant = await ensureMaintenanceService(c.env.DB);
+      srvList.push(mant);
+    } catch {
+      // ignore
+    }
+  }
   const fallbackSrv = srvList[0];
 
   if (!fallbackSrv) {
@@ -2138,7 +2226,12 @@ apiRoutes.post('/admin/citas/importar-lote', async (c) => {
         continue;
       }
 
-      const srv = srvList.find((s) => s.id === Number(raw.servicio_id)) || fallbackSrv;
+      const isMaintToken =
+        typeof raw.servicio_id === 'string' &&
+        raw.servicio_id.trim().toUpperCase() === 'MANTENIMIENTO';
+      const srv = isMaintToken
+        ? srvList.find((s) => isMaintenanceService(s)) || fallbackSrv
+        : srvList.find((s) => s.id === Number(raw.servicio_id)) || fallbackSrv;
       const startDate = new Date(`${fechaYmd}T${horaHhmm}:00-05:00`);
       if (Number.isNaN(startDate.getTime())) {
         errors.push(`Fila #${i + 1} (${clienteNombre}): fecha inválida.`);
@@ -2165,6 +2258,10 @@ apiRoutes.post('/admin/citas/importar-lote', async (c) => {
       }
 
       const montoNum = Number(raw.monto_cop);
+      if ((isMaintenanceService(srv) || srv.precio_cop <= 0) && (!Number.isFinite(montoNum) || montoNum < 1000)) {
+        errors.push(`Fila #${i + 1} (${clienteNombre}): ingresa el valor acordado para Mantenimiento.`);
+        continue;
+      }
       const montoTotal =
         Number.isFinite(montoNum) && montoNum >= 1000 ? Math.round(montoNum) : srv.precio_cop;
       const montoReembolso80 = Math.round(montoTotal * 0.8);

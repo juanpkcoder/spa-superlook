@@ -2,7 +2,9 @@ import {
   ChatSesionRow,
   Env,
   formatCOP,
+  isMaintenanceService,
   NOMBRE_OFICIAL_NEGOCIO,
+  ServicioRow,
   TEXTO_LEGAL_RETENCION_20,
 } from '../types';
 import {
@@ -17,12 +19,78 @@ import { parseChatSession } from './gemini-bot';
 
 export const QUOTES_STORAGE_KEY = '__COTIZACIONES__';
 
+/**
+ * Garantiza que exista el servicio interno "Mantenimiento" en la tabla `servicios`
+ * (activo = 0 para no exponer un checkout público en $0, pero disponible en Panel Mamá,
+ * Cotizador, Escáner IA y reservas con cotización aprobada).
+ */
+export async function ensureMaintenanceService(db: D1Database): Promise<ServicioRow> {
+  const existing = await db
+    .prepare(
+      `SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop, activo
+       FROM servicios
+       WHERE LOWER(nombre) = 'mantenimiento' OR LOWER(categoria) = 'mantenimiento'
+       ORDER BY id ASC
+       LIMIT 1`
+    )
+    .first<ServicioRow>();
+
+  if (existing) {
+    return existing;
+  }
+
+  const categoria = 'Mantenimiento';
+  const nombre = 'Mantenimiento';
+  const descripcion =
+    'Servicio de mantenimiento (uñas, cabello, pestañas u otro) con valor acordado en cotización con la especialista.';
+  const duracionMinutos = 60;
+  const precioCop = 0;
+  const activo = 0;
+
+  const insertRes = await db
+    .prepare(
+      `INSERT INTO servicios (categoria, nombre, descripcion, duracion_minutos, precio_cop, activo)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)`
+    )
+    .bind(categoria, nombre, descripcion, duracionMinutos, precioCop, activo)
+    .run();
+
+  const insertedId = Number(insertRes.meta?.last_row_id || 0);
+  if (insertedId > 0) {
+    return {
+      id: insertedId,
+      categoria,
+      nombre,
+      descripcion,
+      duracion_minutos: duracionMinutos,
+      precio_cop: precioCop,
+      activo,
+    };
+  }
+
+  const refetched = await db
+    .prepare(
+      `SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop, activo
+       FROM servicios
+       WHERE LOWER(nombre) = 'mantenimiento' OR LOWER(categoria) = 'mantenimiento'
+       ORDER BY id ASC
+       LIMIT 1`
+    )
+    .first<ServicioRow>();
+
+  if (!refetched) {
+    throw new Error('No se pudo inicializar el servicio de Mantenimiento en la base de datos.');
+  }
+  return refetched;
+}
+
 export interface QuoteRecord {
   code: string;
   origen: 'WhatsApp Bot' | 'Página Web';
   cliente_nombre: string;
   cliente_telefono: string;
   categoria: string;
+  mantenimiento_para?: string;
   servicio_id?: number;
   servicio_nombre?: string;
   descripcion_diseno: string;
@@ -132,6 +200,7 @@ export async function createQuoteAndNotifyAdmin(
     clienteNombre: string;
     clienteTelefono: string;
     categoria: string;
+    mantenimientoPara?: string;
     servicioId?: number;
     servicioNombre?: string;
     descripcionDiseno: string;
@@ -147,6 +216,7 @@ export async function createQuoteAndNotifyAdmin(
   const code = `COT-${nextSeq}`;
   const fullPhone = normalizeWhatsAppPhone(input.clienteTelefono);
   const nowIso = new Date().toISOString();
+  const mantenimientoPara = input.mantenimientoPara?.trim() || undefined;
 
   const quote: QuoteRecord = {
     code,
@@ -154,6 +224,7 @@ export async function createQuoteAndNotifyAdmin(
     cliente_nombre: (input.clienteNombre || 'Clienta').trim(),
     cliente_telefono: fullPhone,
     categoria: (input.categoria || 'Diseño Personalizado').trim(),
+    mantenimiento_para: mantenimientoPara,
     servicio_id: input.servicioId && input.servicioId > 0 ? input.servicioId : undefined,
     servicio_nombre: input.servicioNombre?.trim() || undefined,
     descripcion_diseno: input.descripcionDiseno.trim(),
@@ -174,15 +245,24 @@ export async function createQuoteAndNotifyAdmin(
   await saveQuotesStore(env, store);
 
   if (getAuthorizedAdminPhones(env).length > 0) {
+    const isMaint =
+      Boolean(quote.mantenimiento_para) ||
+      isMaintenanceService({ categoria: quote.categoria, nombre: quote.servicio_nombre || '' });
     const sugeridoTxt = quote.estimado_cop
       ? `${formatCOP(quote.estimado_cop)}${quote.estimado_rango ? ` (${quote.estimado_rango})` : ''}`
       : quote.estimado_rango || 'Pendiente de tu valoración';
 
-    const headerEmoji = quote.media_id ? '📸💅' : '💅✨';
+    const headerEmoji = quote.media_id ? (isMaint ? '📸🛠️' : '📸💅') : isMaint ? '🛠️✨' : '💅✨';
+    const serviceSuffix =
+      quote.servicio_nombre &&
+      quote.servicio_nombre.toLowerCase() !== quote.categoria.toLowerCase()
+        ? ` · ${quote.servicio_nombre}`
+        : '';
     const caption =
       `${headerEmoji} *[${NOMBRE_OFICIAL_NEGOCIO} · Cotización ${code}]*\n` +
       `• *Clienta:* ${quote.cliente_nombre}${fullPhone ? ` (+${fullPhone})` : ''}\n` +
-      `• *Categoría:* ${quote.categoria}${quote.servicio_nombre ? ` · ${quote.servicio_nombre}` : ''}\n` +
+      `• *Categoría:* ${quote.categoria}${serviceSuffix}\n` +
+      (quote.mantenimiento_para ? `• *Mantenimiento para:* ${quote.mantenimiento_para}\n` : '') +
       `• *Solicitud:* ${quote.descripcion_diseno}\n` +
       (quote.analisis_ia ? `• *Análisis visual IA:* ${quote.analisis_ia}\n` : '') +
       `• *Precio sugerido Bot:* ${sugeridoTxt}\n` +
@@ -191,7 +271,7 @@ export async function createQuoteAndNotifyAdmin(
       (quote.estimado_cop
         ? `✅ *APROBAR ${code}*  (aprueba ${formatCOP(quote.estimado_cop)})\n`
         : '') +
-      `💰 *PRECIO ${code} 85000*  (o escribe el valor que consideres + nota opcional)\n` +
+      `💰 *PRECIO ${code} ${isMaint ? '50000' : '85000'}*  (escribe el valor que consideres + nota opcional)\n` +
       `❌ *RECHAZAR ${code} motivo*\n` +
       `📲 Panel: ${env.DASHBOARD_URL || 'https://spa-superlook.vercel.app'}/panel-mama`;
 
@@ -374,6 +454,7 @@ export async function resolveQuoteAndNotifyClient(
     `✨ *¡Cotización Aprobada en ${NOMBRE_OFICIAL_NEGOCIO}!* 🌸\n\n` +
     `Hola *${quote.cliente_nombre}*, nuestra especialista ya revisó tu solicitud (*${quote.code}*) y confirmó tu precio oficial:\n\n` +
     `• *Servicio / Diseño:* ${quote.servicio_nombre || quote.categoria}\n` +
+    (quote.mantenimiento_para ? `• *Mantenimiento para:* ${quote.mantenimiento_para}\n` : '') +
     `• *Detalle:* ${quote.descripcion_diseno}\n` +
     `• *Precio oficial aprobado:* *${formatCOP(finalPriceCop)}*\n` +
     (quote.nota_mama ? `• *Nota de la especialista:* ${quote.nota_mama}\n` : '') +
@@ -399,10 +480,13 @@ export async function resolveQuoteAndNotifyClient(
     if (quote.servicio_nombre) {
       session.memory.servicio_nombre = quote.servicio_nombre;
     }
+    const detalleConMant = quote.mantenimiento_para
+      ? `Mantenimiento (${quote.mantenimiento_para}): ${quote.descripcion_diseno}`
+      : quote.descripcion_diseno;
     session.memory.cotizacion_aprobada_code = quote.code;
     session.memory.cotizacion_aprobada_cop = finalPriceCop;
-    session.memory.cotizacion_aprobada_detalle = quote.descripcion_diseno.slice(0, 200);
-    session.memory.notas = `Cotización ${quote.code} aprobada por Mamá en ${formatCOP(finalPriceCop)}: ${quote.descripcion_diseno.slice(0, 140)}`;
+    session.memory.cotizacion_aprobada_detalle = detalleConMant.slice(0, 200);
+    session.memory.notas = `Cotización ${quote.code} aprobada por Mamá en ${formatCOP(finalPriceCop)}: ${detalleConMant.slice(0, 140)}`;
     session.turns.push({
       role: 'model',
       text: clientApprovedMsg,
@@ -473,7 +557,8 @@ export async function handleAdminWhatsAppQuoteCommand(
 
     const lines = pending.slice(0, 10).map((q) => {
       const sug = q.estimado_cop ? formatCOP(q.estimado_cop) : q.estimado_rango || 'Sin estimado';
-      return `• *${q.code}* | ${q.cliente_nombre} | ${q.categoria} | Sug: ${sug}\n  _${q.descripcion_diseno.slice(0, 80)}_`;
+      const catTxt = q.mantenimiento_para ? `${q.categoria} (${q.mantenimiento_para})` : q.categoria;
+      return `• *${q.code}* | ${q.cliente_nombre} | ${catTxt} | Sug: ${sug}\n  _${q.descripcion_diseno.slice(0, 80)}_`;
     });
 
     await sendWhatsAppText(

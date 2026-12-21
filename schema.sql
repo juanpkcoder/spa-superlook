@@ -240,4 +240,14 @@ INSERT INTO servicios (categoria, nombre, descripcion, duracion_minutos, precio_
     120,
     115000,
     1
+  ),
+
+  -- 6. MANTENIMIENTO (Uso interno Panel Mamá / Cotizador con valor acordado)
+  (
+    'Mantenimiento',
+    'Mantenimiento',
+    'Servicio de mantenimiento (uñas, cabello, pestañas u otro) con valor acordado en cotización con la especialista.',
+    60,
+    0,
+    0
   );

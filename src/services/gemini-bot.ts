@@ -3,6 +3,7 @@ import {
   CitaRow,
   Env,
   formatCOP,
+  isMaintenanceService,
   MODALIDAD_ATENCION_RESERVA,
   NOMBRE_OFICIAL_NEGOCIO,
   ServicioRow,
@@ -12,7 +13,7 @@ import { createWompiPaymentLink } from './wompi';
 import { createBoldPaymentLink } from './bold';
 import { sendWhatsAppText, notifyAdminPhonesText } from './whatsapp';
 import { buildClientCitaUrl } from './security';
-import { createQuoteAndNotifyAdmin } from './quotes';
+import { createQuoteAndNotifyAdmin, ensureMaintenanceService } from './quotes';
 import { calcularBloquesDisponiblesFast, findBookingConflict } from './availability';
 import { syncCitaToNotion } from './notion';
 
@@ -273,11 +274,16 @@ async function executeBotTool(
     ).trim();
     const telefonoArgs = String(call.args.cliente_telefono || fromPhone || '').replace(/\D/g, '');
     const categoria = String(call.args.categoria || 'Diseño Personalizado').trim();
+    const mantenimientoPara = call.args.mantenimiento_para
+      ? String(call.args.mantenimiento_para).trim()
+      : '';
+    const isMaintenanceQuote =
+      categoria.toLowerCase().includes('mantenimiento') || Boolean(mantenimientoPara);
     const descripcionDiseno = String(call.args.descripcion_diseno || '').trim();
     const analisisIa = call.args.analisis_ia ? String(call.args.analisis_ia).trim() : '';
     const estimadoCopRaw = Number(call.args.estimado_cop || 0);
     const estimadoCop =
-      Number.isFinite(estimadoCopRaw) && estimadoCopRaw >= 5000
+      !isMaintenanceQuote && Number.isFinite(estimadoCopRaw) && estimadoCopRaw >= 5000
         ? Math.round(estimadoCopRaw)
         : undefined;
     const fechaTentativa = call.args.fecha_tentativa
@@ -285,15 +291,19 @@ async function executeBotTool(
       : memory.fecha_ymd
         ? `${memory.fecha_ymd} ${memory.hora_hhmm || ''}`.trim()
         : '';
-    const estimadoOrientativo = call.args.estimado_orientativo
-      ? String(call.args.estimado_orientativo).trim()
-      : estimadoCop
-        ? `Aprox. ${formatCOP(estimadoCop)}`
-        : '';
+    const estimadoOrientativo = isMaintenanceQuote
+      ? 'Valor personalizado según valoración de nuestra especialista'
+      : call.args.estimado_orientativo
+        ? String(call.args.estimado_orientativo).trim()
+        : estimadoCop
+          ? `Aprox. ${formatCOP(estimadoCop)}`
+          : '';
     const servicioIdArg = Number(call.args.servicio_id || memory.servicio_id || 0);
 
     let servicioBase: ServicioRow | null = null;
-    if (servicioIdArg > 0) {
+    if (isMaintenanceQuote) {
+      servicioBase = await ensureMaintenanceService(env.DB);
+    } else if (servicioIdArg > 0) {
       servicioBase = await env.DB.prepare(
         'SELECT id, categoria, nombre, duracion_minutos, precio_cop FROM servicios WHERE id = ?1 AND activo = 1'
       )
@@ -306,16 +316,19 @@ async function executeBotTool(
     }
     if (servicioBase) {
       memory.servicio_id = servicioBase.id;
-      memory.servicio_nombre = servicioBase.nombre;
+      memory.servicio_nombre =
+        isMaintenanceQuote && mantenimientoPara
+          ? `Mantenimiento (${mantenimientoPara})`
+          : servicioBase.nombre;
     }
     if (descripcionDiseno) {
-      memory.notas = `${categoria}: ${descripcionDiseno}`.slice(0, 220);
+      memory.notas = `${categoria}${mantenimientoPara ? ` (${mantenimientoPara})` : ''}: ${descripcionDiseno}`.slice(0, 220);
     }
 
     if (!descripcionDiseno && !analisisIa) {
       return {
         ok: false,
-        error: 'Describe el diseño de uñas o trabajo de cabello antes de enviar la cotización.',
+        error: 'Describe el diseño, mantenimiento o trabajo solicitado antes de enviar la cotización.',
       };
     }
 
@@ -323,12 +336,16 @@ async function executeBotTool(
       origen: origin,
       clienteNombre,
       clienteTelefono: telefonoArgs,
-      categoria,
+      categoria: isMaintenanceQuote ? 'Mantenimiento' : categoria,
+      mantenimientoPara: isMaintenanceQuote ? mantenimientoPara || descripcionDiseno.slice(0, 80) : undefined,
       servicioId: servicioBase?.id,
-      servicioNombre: servicioBase?.nombre,
+      servicioNombre:
+        isMaintenanceQuote && mantenimientoPara
+          ? `Mantenimiento (${mantenimientoPara})`
+          : servicioBase?.nombre,
       descripcionDiseno: descripcionDiseno || analisisIa,
       analisisIa: analisisIa || undefined,
-      estimadoCop: estimadoCop || servicioBase?.precio_cop,
+      estimadoCop: isMaintenanceQuote ? undefined : estimadoCop || servicioBase?.precio_cop,
       estimadoRango: estimadoOrientativo || undefined,
       fechaTentativa: fechaTentativa || undefined,
       mediaId: ctx.attachedImage?.mediaId,
@@ -386,13 +403,19 @@ async function executeBotTool(
       };
     }
 
+    const tieneCotizacionAprobada =
+      Boolean(memory.cotizacion_aprobada_cop && memory.cotizacion_aprobada_cop >= 5000) &&
+      call.args.usar_precio_cotizacion_aprobada !== false;
+
     const servicio = await env.DB.prepare(
-      'SELECT id, categoria, nombre, duracion_minutos, precio_cop FROM servicios WHERE id = ?1 AND activo = 1'
+      tieneCotizacionAprobada
+        ? 'SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop, activo FROM servicios WHERE id = ?1'
+        : 'SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop, activo FROM servicios WHERE id = ?1 AND activo = 1'
     )
       .bind(servicioId)
       .first<ServicioRow>();
 
-    if (!servicio) {
+    if (!servicio || (!tieneCotizacionAprobada && (servicio.activo !== 1 || isMaintenanceService(servicio)))) {
       return { ok: false, error: 'El servicio_id solicitado no existe o no está activo en el catálogo.' };
     }
 
@@ -674,8 +697,9 @@ FLUJO INTELIGENTE DE RESERVA Y COTIZACIÓN CON FOTOS (SIGUE ESTO AL PIE DE LA LE
      * **Link de pago automático en Bold** (\`payment_link\`)
      * **Enlace privado de su ticket** (\`link_gestion_cita\`)
      * Recordatorio breve de bloqueo de 20 minutos y política obligatoria (80% reembolso / 20% retención).
-4. **CONFIRMACIÓN DE MANTENIMIENTOS (25 DÍAS UÑAS / 30 DÍAS CABELLO)**:
-   - Si el cliente confirma tras un recordatorio de mantenimiento, usa la MEMORIA ACTUAL (nombre y servicio) y pregúntale solo día/hora si falta, o agenda de una vez con \`crear_reserva_con_pago\`.
+4. **MANTENIMIENTOS (COTIZACIÓN Y RECORDATORIOS)**:
+   - Si la clienta pide un **mantenimiento** (retoque de uñas acrílicas/gel/poligel/semipermanente, keratina, color/raíz, pestañas u otro), pregúntale **para qué servicio es el mantenimiento** y cómo está actualmente (si aún no lo especificó), y llama a \`solicitar_cotizacion_personalizada\` con \`categoria: "Mantenimiento"\`, \`mantenimiento_para\` (ej. "Uñas en Acrílico", "Pestañas Pelo a Pelo", "Keratina") y \`descripcion_diseno\`, SIN inventar un valor fijo, para que nuestra especialista le dé el precio exacto del mantenimiento!
+   - Si el cliente confirma tras un recordatorio de mantenimiento y ya tiene servicio/precio definido, usa la MEMORIA ACTUAL (nombre y servicio) y pregúntale solo día/hora si falta, o agenda de una vez con \`crear_reserva_con_pago\`.
 5. **Datos oficiales de Spa Superlook**:
    - Ubicación: Transversal 86A #83A-30 (atención ÚNICAMENTE bajo reserva previa).
    - Instagram oficial: https://www.instagram.com/yc_peluqueriasuperlook/ (@yc_peluqueriasuperlook)
@@ -758,16 +782,20 @@ function getToolsDeclaration() {
               },
               categoria: {
                 type: 'STRING',
-                description: 'Categoría (ej. Uñas & Manicure, Pedicure & Spa Pies, Tratamientos Capilares, Cabello, Corte & Color, Pestañas & Mirada)',
+                description: 'Categoría (ej. Mantenimiento, Uñas & Manicure, Pedicure & Spa Pies, Tratamientos Capilares, Cabello, Corte & Color, Pestañas & Mirada)',
               },
-              descripcion_diseno: { type: 'STRING', description: 'Detalle del servicio, largo, técnica o diseño solicitado' },
+              mantenimiento_para: {
+                type: 'STRING',
+                description: 'Obligatorio cuando categoria es Mantenimiento: especifica para qué servicio es (ej. Uñas en Acrílico, Keratina, Pestañas Pelo a Pelo, Retoque de Raíz).',
+              },
+              descripcion_diseno: { type: 'STRING', description: 'Detalle del servicio, estado actual del mantenimiento, largo, técnica o diseño solicitado' },
               analisis_ia: {
                 type: 'STRING',
                 description: 'Resumen breve de lo observado en la foto enviada por la clienta (si aplica)',
               },
               estimado_cop: {
                 type: 'INTEGER',
-                description: 'Valor numérico sugerido en pesos colombianos (ej. 85000) según la tabla de rangos de la especialista',
+                description: 'Valor numérico sugerido en pesos colombianos (ej. 85000) según la tabla de rangos de la especialista (omitir para Mantenimiento)',
               },
               estimado_orientativo: { type: 'STRING', description: 'Rango orientativo legible (ej. "$75.000 - $90.000")' },
               fecha_tentativa: { type: 'STRING', description: 'Fecha/hora deseada si la mencionó' },

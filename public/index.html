@@ -97,6 +97,16 @@
               <div class="skeleton-card"></div>
             </div>
           </div>
+
+          <div class="catalog-maint-banner">
+            <div>
+              <strong>🛠️ ¿Necesitas un Mantenimiento?</strong>
+              <p>Cuéntanos para qué servicio es y nuestra especialista te confirma el valor exacto por WhatsApp.</p>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" onclick="openConciergeModal('cotizar', 'Mantenimiento')">
+              Cotizar Mantenimiento →
+            </button>
+          </div>
         </div>
 
         <!-- Columna derecha: Reserva de Turno (Sticky en escritorio) -->
@@ -284,19 +294,42 @@
       <!-- Tab 1: Formulario Rápido de Cotización (Avisa al instante a Mamá por WhatsApp) -->
       <div id="conciergePaneCotizar" class="concierge-pane">
         <p style="font-size:0.81rem; color:var(--neutral-500); margin-bottom:0.8rem;">
-          ¿Quieres un diseño especial de uñas, balayage, tintura o tratamiento para tu cabello? Cuéntanos los detalles y avisamos al instante a nuestra especialista por WhatsApp.
+          ¿Quieres un diseño especial de uñas, balayage, tintura, tratamiento o <strong>mantenimiento</strong>? Cuéntanos los detalles y avisamos al instante a nuestra especialista por WhatsApp para darte el valor exacto.
         </p>
         <form id="quoteForm" onsubmit="handleQuoteSubmit(event)">
           <div class="form-group">
             <label for="quoteCategoria">¿Qué deseas cotizar?</label>
-            <select id="quoteCategoria" class="form-control" required>
+            <select id="quoteCategoria" class="form-control" onchange="onQuoteCategoryChange()" required>
               <option value="Uñas & Manicure">💅 Uñas & Manicure (Semipermanente / Acrílico / Press-On / Poligel)</option>
               <option value="Pedicure & Spa Pies">🦶 Pedicure & Spa Pies (Tradicional / Semipermanente)</option>
               <option value="Tratamientos Capilares">✨ Tratamientos Capilares (Keratina / Cirugía / Laminado)</option>
               <option value="Cabello, Corte & Color">💇‍♀️ Cabello, Corte & Color (Balayage / Babylights / Mechas / Color)</option>
               <option value="Pestañas & Mirada">👁️ Pestañas & Mirada (Pelo a Pelo / 3D / Punto a Punto / Tira)</option>
+              <option value="Mantenimiento">🛠️ Mantenimiento (Retoque de Uñas / Cabello / Pestañas / Otro)</option>
             </select>
           </div>
+
+          <div id="quoteMantenimientoGroup" class="quote-maint-banner hidden">
+            <div class="form-group" style="margin-bottom:0.55rem;">
+              <label for="quoteMantenimientoTipo">¿Para qué servicio es el mantenimiento?</label>
+              <select id="quoteMantenimientoTipo" class="form-control" onchange="onQuoteMaintenanceTypeChange()">
+                <option value="">Selecciona para qué es tu mantenimiento...</option>
+                <option value="Uñas en Acrílico">💅 Mantenimiento de Uñas en Acrílico</option>
+                <option value="Uñas en Gel / Poligel">💅 Mantenimiento de Uñas en Gel / Poligel</option>
+                <option value="Uñas Soft Gel / Press-On">💅 Mantenimiento de Soft Gel / Press-On</option>
+                <option value="Manicure Semipermanente">💅 Retoque / Retiro de Semipermanente</option>
+                <option value="Keratina / Alisado / Cirugía Capilar">✨ Mantenimiento de Keratina / Alisado / Cirugía</option>
+                <option value="Color / Balayage / Mechas / Retoque de Raíz">💇‍♀️ Mantenimiento de Color / Balayage / Retoque de Raíz</option>
+                <option value="Extensiones de Pestañas (Pelo a Pelo / 3D)">👁️ Mantenimiento / Retoque de Pestañas</option>
+                <option value="Otro">🌸 Otro mantenimiento (especificar)</option>
+              </select>
+            </div>
+            <div id="quoteMantenimientoOtroWrap" class="form-group hidden" style="margin-bottom:0;">
+              <label for="quoteMantenimientoOtro">Especifica para qué es el mantenimiento</label>
+              <input type="text" id="quoteMantenimientoOtro" class="form-control" placeholder="Ej: Retoque de pedicure semipermanente, reconstrucción de 2 uñas..." />
+            </div>
+          </div>
+
           <div class="form-row">
             <div class="form-group">
               <label for="quoteNombre">Tu Nombre</label>
@@ -308,7 +341,7 @@
             </div>
           </div>
           <div class="form-group">
-            <label for="quoteDescripcion">Describe tu diseño o cabello</label>
+            <label for="quoteDescripcion" id="quoteDescripcionLabel">Describe tu diseño o cabello</label>
             <textarea id="quoteDescripcion" class="form-control" rows="3" placeholder="Ej: Cabello a media espalda castaño oscuro, quiero balayage tono caramelo... o uñas acrílicas #3 con diseño francés y brillos" required></textarea>
           </div>
           <div class="form-group">
