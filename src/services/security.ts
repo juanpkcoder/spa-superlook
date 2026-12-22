@@ -149,57 +149,163 @@ export async function buildAdminCashDecisionUrl(env: Env, citaId: string): Promi
   return `${baseUrl}/api/efectivo/${encodeURIComponent(citaId)}/decidir?token=${encodeURIComponent(token)}`;
 }
 
+export const ADMIN_SESSION_COOKIE_NAME = 'superlook_admin_session';
+export const ADMIN_SESSION_SHORT_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas
+export const ADMIN_SESSION_REMEMBER_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 días (sliding)
+
 /**
- * Genera un token de sesión administrativo firmado con HMAC (válido por 24 horas).
+ * Genera un token de sesión administrativo firmado con HMAC-SHA256
+ * (24 horas estándar o 30 días cuando Mamá marca "Recordar sesión").
  */
-export async function createAdminSessionToken(env: Env): Promise<string> {
+export async function createAdminSessionToken(
+  env: Env,
+  options: { rememberMe?: boolean } = {}
+): Promise<{ token: string; expiresInHours: number; maxAgeSec: number }> {
   const secret = getDashboardSigningSecret(env);
   if (!secret) {
     throw new Error('ADMIN_DASHBOARD_SECRET no está configurado.');
   }
-  const exp = Date.now() + 24 * 60 * 60 * 1000;
-  const payload = `admin.${exp}`;
+  const rememberMe = Boolean(options.rememberMe);
+  const ttlMs = rememberMe ? ADMIN_SESSION_REMEMBER_TTL_MS : ADMIN_SESSION_SHORT_TTL_MS;
+  const prefix = rememberMe ? 'admin30' : 'admin';
+  const exp = Date.now() + ttlMs;
+  const payload = `${prefix}.${exp}`;
   const sig = await hmacSha256Hex(secret, payload);
-  return `${payload}.${sig}`;
+  return {
+    token: `${payload}.${sig}`,
+    expiresInHours: Math.round(ttlMs / (60 * 60 * 1000)),
+    maxAgeSec: Math.round(ttlMs / 1000),
+  };
 }
 
-/**
- * Verifica si el request incluye un token Bearer de administrador válido
- * (ya sea un token de sesión firmado vigente o la clave ADMIN_DASHBOARD_SECRET directa).
- */
-export async function isValidAdminRequest(c: Context<{ Bindings: Env }>): Promise<boolean> {
-  const secret = getDashboardSigningSecret(c.env);
-  if (!secret) {
-    return false;
+function extractCookieValue(cookieHeader: string | undefined | null, name: string): string {
+  if (!cookieHeader) return '';
+  const pairs = cookieHeader.split(';');
+  for (const rawPair of pairs) {
+    const idx = rawPair.indexOf('=');
+    if (idx === -1) continue;
+    const k = rawPair.slice(0, idx).trim();
+    if (k === name) {
+      return rawPair.slice(idx + 1).trim();
+    }
+  }
+  return '';
+}
+
+export function isHttpsRequest(c: Context<{ Bindings: Env }>): boolean {
+  const proto = (c.req.header('x-forwarded-proto') || '').toLowerCase();
+  if (proto === 'https') return true;
+  if (proto === 'http') return false;
+  return c.req.url.startsWith('https://');
+}
+
+export function buildAdminSessionCookieHeader(
+  token: string,
+  options: { rememberMe: boolean; isHttps: boolean }
+): string {
+  const parts = [
+    `${ADMIN_SESSION_COOKIE_NAME}=${token}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Strict',
+  ];
+  if (options.isHttps) {
+    parts.push('Secure');
+  }
+  if (options.rememberMe) {
+    parts.push(`Max-Age=${Math.round(ADMIN_SESSION_REMEMBER_TTL_MS / 1000)}`);
+  }
+  return parts.join('; ');
+}
+
+export function buildClearAdminSessionCookieHeader(isHttps: boolean): string {
+  const parts = [
+    `${ADMIN_SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Strict',
+    'Max-Age=0',
+  ];
+  if (isHttps) {
+    parts.push('Secure');
+  }
+  return parts.join('; ');
+}
+
+async function verifyAdminTokenString(
+  token: string,
+  secret: string
+): Promise<{ valid: boolean; rememberMe: boolean; exp: number }> {
+  const trimmed = (token || '').trim();
+  if (!trimmed) return { valid: false, rememberMe: false, exp: 0 };
+
+  if (timingSafeEqualStr(trimmed, secret)) {
+    return { valid: true, rememberMe: false, exp: Date.now() + ADMIN_SESSION_SHORT_TTL_MS };
   }
 
-  const authHeader = c.req.header('Authorization') || '';
-  if (!authHeader.startsWith('Bearer ')) {
-    return false;
-  }
-
-  const token = authHeader.slice(7).trim();
-  if (!token) {
-    return false;
-  }
-
-  if (timingSafeEqualStr(token, secret)) {
-    return true;
-  }
-
-  const parts = token.split('.');
-  if (parts.length !== 3 || parts[0] !== 'admin') {
-    return false;
+  const parts = trimmed.split('.');
+  if (parts.length !== 3 || (parts[0] !== 'admin' && parts[0] !== 'admin30')) {
+    return { valid: false, rememberMe: false, exp: 0 };
   }
 
   const exp = Number(parts[1]);
   const providedSig = parts[2].toLowerCase();
   if (!Number.isFinite(exp) || Date.now() > exp) {
-    return false;
+    return { valid: false, rememberMe: false, exp: 0 };
   }
 
-  const expectedSig = (await hmacSha256Hex(secret, `admin.${parts[1]}`)).toLowerCase();
-  return timingSafeEqualStr(providedSig, expectedSig);
+  const expectedSig = (await hmacSha256Hex(secret, `${parts[0]}.${parts[1]}`)).toLowerCase();
+  if (!timingSafeEqualStr(providedSig, expectedSig)) {
+    return { valid: false, rememberMe: false, exp: 0 };
+  }
+
+  return {
+    valid: true,
+    rememberMe: parts[0] === 'admin30',
+    exp,
+  };
+}
+
+/**
+ * Verifica si el request cuenta con sesión administrativa válida, ya sea mediante
+ * cookie HttpOnly firmada (`superlook_admin_session`) o header `Authorization: Bearer`.
+ */
+export async function verifyAdminRequestDetailed(
+  c: Context<{ Bindings: Env }>
+): Promise<{ valid: boolean; via: 'cookie' | 'bearer' | 'none'; rememberMe: boolean; exp: number }> {
+  const secret = getDashboardSigningSecret(c.env);
+  if (!secret) {
+    return { valid: false, via: 'none', rememberMe: false, exp: 0 };
+  }
+
+  // 1. Revisar cookie HttpOnly segura primero
+  const cookieToken = extractCookieValue(c.req.header('Cookie'), ADMIN_SESSION_COOKIE_NAME);
+  if (cookieToken) {
+    const cookieCheck = await verifyAdminTokenString(cookieToken, secret);
+    if (cookieCheck.valid) {
+      return { valid: true, via: 'cookie', rememberMe: cookieCheck.rememberMe, exp: cookieCheck.exp };
+    }
+  }
+
+  // 2. Respaldo: header Authorization: Bearer <token>
+  const authHeader = c.req.header('Authorization') || '';
+  if (authHeader.startsWith('Bearer ')) {
+    const bearerToken = authHeader.slice(7).trim();
+    const bearerCheck = await verifyAdminTokenString(bearerToken, secret);
+    if (bearerCheck.valid) {
+      return { valid: true, via: 'bearer', rememberMe: bearerCheck.rememberMe, exp: bearerCheck.exp };
+    }
+  }
+
+  return { valid: false, via: 'none', rememberMe: false, exp: 0 };
+}
+
+/**
+ * Verifica si el request incluye una sesión de administrador válida (cookie HttpOnly o Bearer).
+ */
+export async function isValidAdminRequest(c: Context<{ Bindings: Env }>): Promise<boolean> {
+  const check = await verifyAdminRequestDetailed(c);
+  return check.valid;
 }
 
 /**

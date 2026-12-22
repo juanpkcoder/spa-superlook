@@ -11,6 +11,8 @@ import {
   ONLINE_PAYMENT_HOLD_MINUTES,
   ServicioRow,
   TEXTO_LEGAL_RETENCION_20,
+  UNPAID_AUTO_CANCEL_HOURS,
+  UNPAID_EXPIRED_TX_MARKER,
 } from '../types';
 import { createWompiPaymentLink } from '../services/wompi';
 import { createBoldPaymentLink } from '../services/bold';
@@ -27,6 +29,7 @@ import {
   resolveQuoteAndNotifyClient,
 } from '../services/quotes';
 import {
+  cancelExpiredUnpaidCitas,
   computeAvailableSlotsFromBusy,
   fetchBusyBlocksForDate,
   findBookingConflict,
@@ -37,6 +40,7 @@ import {
   createCashApprovalRequest,
   dispatchCashRequestNotifications,
   resolveCashApprovalRequest,
+  sendAdminFixedGuideToWhatsApp,
 } from '../services/cash-requests';
 import {
   clearNotionConfigInDb,
@@ -50,14 +54,18 @@ import {
 } from '../services/notion';
 import { parseHandwrittenAgendaPhoto } from '../services/agenda-ocr';
 import {
+  buildAdminSessionCookieHeader,
+  buildClearAdminSessionCookieHeader,
   buildClientCitaUrl,
   checkRateLimit,
   createAdminSessionToken,
   getClientIp,
   getDashboardSigningSecret,
+  isHttpsRequest,
   isValidAdminRequest,
   timingSafeEqualStr,
   verifyAdminActionToken,
+  verifyAdminRequestDetailed,
   verifyCitaAccessToken,
 } from '../services/security';
 import { ChatSesionRow } from '../types';
@@ -125,7 +133,7 @@ apiRoutes.post('/admin/login', async (c) => {
     );
   }
 
-  let body: { password?: string };
+  let body: { password?: string; remember_me?: boolean };
   try {
     body = await c.req.json();
   } catch {
@@ -137,25 +145,70 @@ apiRoutes.post('/admin/login', async (c) => {
     return c.json({ ok: false, error: 'Contraseña o PIN administrativo incorrecto.' }, 401);
   }
 
-  const token = await createAdminSessionToken(c.env);
+  const rememberMe = body.remember_me !== false;
+  const { token, expiresInHours } = await createAdminSessionToken(c.env, { rememberMe });
+
+  c.header(
+    'Set-Cookie',
+    buildAdminSessionCookieHeader(token, {
+      rememberMe,
+      isHttps: isHttpsRequest(c),
+    })
+  );
+
   return c.json({
     ok: true,
     negocio: NOMBRE_OFICIAL_NEGOCIO,
     token,
-    expires_in_hours: 24,
+    remember_me: rememberMe,
+    expires_in_hours: expiresInHours,
   });
 });
 
 /**
  * GET /api/admin/verify
- * Verifica si el token Bearer actual sigue siendo válido.
+ * Verifica si la sesión administrativa (cookie HttpOnly o Bearer) sigue siendo válida.
+ * Si es una sesión recordada (30 días) con menos de 15 días restantes, la renueva automáticamente.
  */
 apiRoutes.get('/admin/verify', async (c) => {
-  const isAdmin = await isValidAdminRequest(c);
-  if (!isAdmin) {
+  const auth = await verifyAdminRequestDetailed(c);
+  if (!auth.valid) {
     return c.json({ ok: false, error: 'No autorizado' }, 401);
   }
-  return c.json({ ok: true, admin: true, negocio: NOMBRE_OFICIAL_NEGOCIO });
+
+  // Renovación deslizante automática (sliding session) para no pedir contraseña a cada rato
+  const fifteenDaysMs = 15 * 24 * 60 * 60 * 1000;
+  if (auth.via === 'cookie' && auth.rememberMe && auth.exp - Date.now() < fifteenDaysMs) {
+    try {
+      const refreshed = await createAdminSessionToken(c.env, { rememberMe: true });
+      c.header(
+        'Set-Cookie',
+        buildAdminSessionCookieHeader(refreshed.token, {
+          rememberMe: true,
+          isHttps: isHttpsRequest(c),
+        })
+      );
+    } catch {
+      // Mantener sesión actual sin fallar verificación
+    }
+  }
+
+  return c.json({
+    ok: true,
+    admin: true,
+    via: auth.via,
+    remember_me: auth.rememberMe,
+    negocio: NOMBRE_OFICIAL_NEGOCIO,
+  });
+});
+
+/**
+ * POST /api/admin/logout
+ * Cierra la sesión administrativa limpiando la cookie HttpOnly del navegador.
+ */
+apiRoutes.post('/admin/logout', async (c) => {
+  c.header('Set-Cookie', buildClearAdminSessionCookieHeader(isHttpsRequest(c)));
+  return c.json({ ok: true });
 });
 
 // ============================================================================
@@ -170,6 +223,8 @@ apiRoutes.get('/servicios', async (c) => {
   const { results } = await c.env.DB.prepare(
     'SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop, activo FROM servicios WHERE activo = 1 ORDER BY categoria ASC, id ASC'
   ).all<ServicioRow>();
+
+  c.header('Cache-Control', 'public, max-age=30, s-maxage=120, stale-while-revalidate=300');
 
   return c.json({
     ok: true,
@@ -374,10 +429,13 @@ apiRoutes.get('/disponibilidad', async (c) => {
   const fecha = (c.req.query('fecha') || getTodayBogotaYmd()).trim();
   const servicioIdParam = c.req.query('servicio_id');
 
-  // Sincronización pasiva con Notion (máx. cada 90s) para reflejar citas manuales de Mamá sin frenar la respuesta
+  // Sincronización pasiva con Notion (máx. cada 90s) y limpieza de pendientes >6h (máx. cada 10m) sin frenar la respuesta
   runWaitUntilOrAwait(
     c,
-    syncNotionBidirectional(c.env, { minIntervalMs: 90_000, includePush: false }),
+    Promise.allSettled([
+      syncNotionBidirectional(c.env, { minIntervalMs: 90_000, includePush: false }),
+      cancelExpiredUnpaidCitas(c.env.DB, { minIntervalMs: 10 * 60 * 1000 }),
+    ]),
     450
   ).catch(() => {});
 
@@ -923,9 +981,30 @@ apiRoutes.get('/citas/:id', async (c) => {
     return c.json({ ok: false, error: 'Cita no encontrada.' }, 404);
   }
 
+  const esSolicitudEfectivo = isPendingCashApprovalCita(cita);
+  if (!esSolicitudEfectivo && cita.estado === 'PENDIENTE_PAGO') {
+    const createdMs = new Date(cita.created_at).getTime();
+    const expiredMs = UNPAID_AUTO_CANCEL_HOURS * 60 * 60 * 1000;
+    if (Number.isFinite(createdMs) && Date.now() - createdMs >= expiredMs) {
+      const nextTx = cita.wompi_transaction_id
+        ? `${cita.wompi_transaction_id} · ${UNPAID_EXPIRED_TX_MARKER}`
+        : UNPAID_EXPIRED_TX_MARKER;
+      await c.env.DB.prepare(
+        `UPDATE citas
+         SET estado = 'CANCELADA',
+             wompi_transaction_id = ?1
+         WHERE id = ?2 AND estado = 'PENDIENTE_PAGO'`
+      )
+        .bind(nextTx, cita.id)
+        .run();
+      cita.estado = 'CANCELADA';
+      cita.wompi_transaction_id = nextTx;
+      runWaitUntilOrAwait(c, syncCitaToNotion(c.env, { ...cita }), 1000).catch(() => {});
+    }
+  }
+
   const montoReembolso80 = cita.monto_reembolso_80 || Math.round(cita.monto_total * 0.80);
   const montoRetencion20 = cita.monto_total - montoReembolso80;
-  const esSolicitudEfectivo = isPendingCashApprovalCita(cita);
 
   return c.json({
     ok: true,
@@ -1082,6 +1161,20 @@ apiRoutes.get('/citas', async (c) => {
       { ok: false, error: 'Acceso restringido. Inicia sesión en el Dashboard Administrativo.' },
       401
     );
+  }
+
+  // Cancelar automáticamente pendientes de pago que superen 6 horas sin pagar (máx. cada 60s)
+  const unpaidCleanup = await cancelExpiredUnpaidCitas(c.env.DB, { minIntervalMs: 60_000 }).catch(
+    () => ({ cancelledCount: 0, cancelledIds: [] as string[] })
+  );
+  if (unpaidCleanup.cancelledIds.length > 0) {
+    runWaitUntilOrAwait(
+      c,
+      Promise.allSettled(
+        unpaidCleanup.cancelledIds.slice(0, 15).map((id) => syncCitaToNotion(c.env, id))
+      ),
+      1500
+    ).catch(() => {});
   }
 
   const { results } = await c.env.DB.prepare(
@@ -2346,4 +2439,42 @@ apiRoutes.post('/admin/citas/importar-lote', async (c) => {
     },
     201
   );
+});
+
+/**
+ * POST /api/admin/whatsapp/enviar-guia
+ * PROTEGIDO (Solo Admin): Envía directamente al WhatsApp de Mamá (ADMIN_PHONE / ADMIN_PHONES)
+ * el mensaje fijo (pinneable) del Bot de Autorización y Consulta con comandos rápidos y resumen en vivo.
+ */
+apiRoutes.post('/admin/whatsapp/enviar-guia', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  const result = await sendAdminFixedGuideToWhatsApp(c.env);
+  if (!result.ok) {
+    return c.json(
+      {
+        ok: false,
+        error:
+          result.phones_failed[0]?.error ||
+          'No se pudo entregar el mensaje por WhatsApp Cloud API. Abre el chat del bot y envía MENU para activar la ventana de 24h.',
+        phones_sent: result.phones_sent,
+        phones_failed: result.phones_failed,
+        whatsapp_bot_link: result.whatsapp_bot_link,
+        message_preview: result.message_preview,
+      },
+      502
+    );
+  }
+
+  return c.json({
+    ok: true,
+    phones_sent: result.phones_sent,
+    phones_failed: result.phones_failed,
+    whatsapp_bot_link: result.whatsapp_bot_link,
+    message_preview: result.message_preview,
+    mensaje: `Guía fija del Bot enviada por WhatsApp a ${result.phones_sent.map((p) => `+${p}`).join(', ')}.`,
+  });
 });

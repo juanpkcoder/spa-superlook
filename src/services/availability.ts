@@ -3,6 +3,8 @@ import {
   CASH_PENDING_TX_MARKER,
   CitaRow,
   ONLINE_PAYMENT_HOLD_MINUTES,
+  UNPAID_AUTO_CANCEL_HOURS,
+  UNPAID_EXPIRED_TX_MARKER,
 } from '../types';
 
 export type BusyBlockRow = Pick<
@@ -185,4 +187,62 @@ export async function calcularBloquesDisponiblesFast(
 ): Promise<string[]> {
   const busy = await fetchBusyBlocksForDate(db, fechaYmd);
   return computeAvailableSlotsFromBusy(fechaYmd, duracionMinutos, busy);
+}
+
+let lastUnpaidCleanupAt = 0;
+
+/**
+ * Cancela automáticamente los turnos que llevan más de 6 horas en estado `PENDIENTE_PAGO`
+ * sin haber recibido pago (excluyendo solicitudes de efectivo que esperan aprobación de Mamá),
+ * evitando acumulación de tickets vencidos en la base de datos y el dashboard.
+ */
+export async function cancelExpiredUnpaidCitas(
+  db: D1Database,
+  options: { minIntervalMs?: number; nowMs?: number } = {}
+): Promise<{ cancelledCount: number; cancelledIds: string[] }> {
+  const nowMs = options.nowMs ?? Date.now();
+  const minIntervalMs = options.minIntervalMs ?? 0;
+
+  if (minIntervalMs > 0 && lastUnpaidCleanupAt > 0 && nowMs - lastUnpaidCleanupAt < minIntervalMs) {
+    return { cancelledCount: 0, cancelledIds: [] };
+  }
+  lastUnpaidCleanupAt = nowMs;
+
+  const cutoffIso = new Date(nowMs - UNPAID_AUTO_CANCEL_HOURS * 60 * 60 * 1000).toISOString();
+
+  const { results: expiredRows } = await db
+    .prepare(
+      `SELECT id FROM citas
+       WHERE estado = 'PENDIENTE_PAGO'
+         AND COALESCE(wompi_transaction_id, '') != ?1
+         AND created_at <= ?2
+       LIMIT 100`
+    )
+    .bind(CASH_PENDING_TX_MARKER, cutoffIso)
+    .all<{ id: string }>();
+
+  const expiredIds = (expiredRows || []).map((r) => r.id);
+  if (expiredIds.length === 0) {
+    return { cancelledCount: 0, cancelledIds: [] };
+  }
+
+  await db
+    .prepare(
+      `UPDATE citas
+       SET estado = 'CANCELADA',
+           wompi_transaction_id = CASE
+             WHEN COALESCE(wompi_transaction_id, '') = '' THEN ?3
+             ELSE wompi_transaction_id || ' · ' || ?3
+           END
+       WHERE estado = 'PENDIENTE_PAGO'
+         AND COALESCE(wompi_transaction_id, '') != ?1
+         AND created_at <= ?2`
+    )
+    .bind(CASH_PENDING_TX_MARKER, cutoffIso, UNPAID_EXPIRED_TX_MARKER)
+    .run();
+
+  return {
+    cancelledCount: expiredIds.length,
+    cancelledIds: expiredIds,
+  };
 }

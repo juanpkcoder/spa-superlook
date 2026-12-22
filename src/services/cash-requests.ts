@@ -10,6 +10,7 @@ import {
 } from '../types';
 import { buildAdminCashDecisionUrl, buildClientCitaUrl } from './security';
 import {
+  getAuthorizedAdminPhones,
   isAuthorizedAdminPhone,
   normalizeWhatsAppPhone,
   notifyAdminPhonesText,
@@ -22,6 +23,7 @@ import {
 } from './availability';
 import { syncCitaToNotion } from './notion';
 import { parseChatSession } from './gemini-bot';
+import { listQuotes } from './quotes';
 
 export const CASH_SEQ_STORAGE_KEY = '__CASH_SEQ__';
 
@@ -378,6 +380,131 @@ export async function resolveCashApprovalRequest(
 }
 
 /**
+ * Construye el mensaje directo fijo (pinneable) para el WhatsApp de Mamá con el resumen
+ * en vivo y todos los comandos del Bot de Autorización y Consulta.
+ */
+export async function buildAdminFixedGuideMessage(env: Env): Promise<string> {
+  const todayYmd = getTodayBogotaYmd();
+  const { dayStartUtc, dayEndUtc } = getBogotaDayUtcBounds(todayYmd);
+
+  let citasHoyCount = 0;
+  let efectivoPendienteCount = 0;
+  let cotizacionesPendientesCount = 0;
+
+  try {
+    const [hoyRes, cashRes, quotes] = await Promise.all([
+      env.DB.prepare(
+        `SELECT id, estado, metodo_pago, wompi_transaction_id
+         FROM citas
+         WHERE fecha_hora_inicio >= ?1
+           AND fecha_hora_inicio <= ?2
+           AND estado IN ('CONFIRMADA', 'PENDIENTE_APROBACION', 'PENDIENTE_PAGO')`
+      )
+        .bind(dayStartUtc, dayEndUtc)
+        .all<Pick<CitaConServicioRow, 'id' | 'estado' | 'metodo_pago' | 'wompi_transaction_id'>>(),
+      env.DB.prepare(
+        `SELECT id
+         FROM citas
+         WHERE estado = 'PENDIENTE_APROBACION'
+            OR (estado = 'PENDIENTE_PAGO' AND wompi_transaction_id = ?1)`
+      )
+        .bind(CASH_PENDING_TX_MARKER)
+        .all<{ id: string }>(),
+      listQuotes(env),
+    ]);
+
+    citasHoyCount = (hoyRes.results || []).filter(
+      (c) => c.estado === 'CONFIRMADA' || isPendingCashApprovalCita(c)
+    ).length;
+    efectivoPendienteCount = (cashRes.results || []).length;
+    cotizacionesPendientesCount = (quotes || []).filter((q) => q.estado === 'PENDIENTE').length;
+  } catch {
+    // Enviar la guía incluso si alguna consulta de conteo falla
+  }
+
+  const panelUrl = `${(env.DASHBOARD_URL || 'https://spa-superlook.vercel.app').replace(/\/$/, '')}/panel-mama`;
+
+  return (
+    `🌸 *Bot de Autorización y Consulta · ${NOMBRE_OFICIAL_NEGOCIO}* ✨\n\n` +
+    `Hola Mamá 💖 Este es tu chat directo con el asistente administrativo. *Guárdalo y fíjalo (📌)* para autorizar efectivo, cotizar diseños/mantenimientos y consultar tu agenda desde WhatsApp en segundos:\n\n` +
+    `📊 *Resumen ahora mismo (${todayYmd}):*\n` +
+    `• Citas de hoy: *${citasHoyCount}*\n` +
+    `• Efectivo por aprobar: *${efectivoPendienteCount}*\n` +
+    `• Cotizaciones pendientes: *${cotizacionesPendientesCount}*\n\n` +
+    `💵 *AUTORIZAR PAGOS EN EFECTIVO*\n` +
+    `• *EFECTIVO* → Ver solicitudes pendientes\n` +
+    `• *ACEPTAR EFE-101* → Aprobar y confirmar turno\n` +
+    `• *RECHAZAR EFE-101 motivo* → Rechazar y liberar turno\n\n` +
+    `💅 *COTIZACIONES Y MANTENIMIENTOS*\n` +
+    `• *COTIZACIONES* → Ver solicitudes pendientes\n` +
+    `• *PRECIO COT-101 50000* → Dar valor exacto y avisar a la clienta\n` +
+    `• *APROBAR COT-101* → Aprobar valor sugerido\n` +
+    `• *RECHAZAR COT-101 motivo* → Rechazar solicitud\n\n` +
+    `📅 *CONSULTAR AGENDA Y CONTROLAR BOT*\n` +
+    `• *AGENDA HOY* / *AGENDA MAÑANA* → Ver tus citas del día\n` +
+    `• *BOT 3105551234 OFF* / *ON* → Pausar o reactivar bot en un chat\n` +
+    `• *MENU* (o *AYUDA*) → Volver a ver esta guía fija\n\n` +
+    `📲 *Panel Privado Mamá:*\n${panelUrl}\n\n` +
+    `📌 _Tip: mantén presionado este mensaje en WhatsApp y toca "Fijar" (y fija este chat arriba) para tenerlo siempre presente._`
+  );
+}
+
+/**
+ * Envía el mensaje directo de guía fija del Bot de Autorización y Consulta
+ * a todos los números administrativos configurados (teléfono personal de Mamá + corporativo).
+ */
+export async function sendAdminFixedGuideToWhatsApp(env: Env): Promise<{
+  ok: boolean;
+  phones_sent: string[];
+  phones_failed: Array<{ phone: string; error: string }>;
+  message_preview: string;
+  whatsapp_bot_link: string;
+}> {
+  const phones = getAuthorizedAdminPhones(env);
+  const message = await buildAdminFixedGuideMessage(env);
+  const whatsappBotLink = 'https://wa.me/573124597896?text=MENU';
+
+  if (phones.length === 0) {
+    return {
+      ok: false,
+      phones_sent: [],
+      phones_failed: [{ phone: '', error: 'No hay ADMIN_PHONE configurado en el servidor.' }],
+      message_preview: message,
+      whatsapp_bot_link: whatsappBotLink,
+    };
+  }
+
+  const settled = await Promise.all(
+    phones.map(async (phone) => {
+      const res = await sendWhatsAppText(env, phone, message);
+      return { phone, res };
+    })
+  );
+
+  const phonesSent: string[] = [];
+  const phonesFailed: Array<{ phone: string; error: string }> = [];
+
+  for (const item of settled) {
+    if (item.res.ok) {
+      phonesSent.push(item.phone);
+    } else {
+      phonesFailed.push({
+        phone: item.phone,
+        error: item.res.error || 'No se pudo entregar el mensaje por WhatsApp Cloud API',
+      });
+    }
+  }
+
+  return {
+    ok: phonesSent.length > 0,
+    phones_sent: phonesSent,
+    phones_failed: phonesFailed,
+    message_preview: message,
+    whatsapp_bot_link: whatsappBotLink,
+  };
+}
+
+/**
  * Intercepta comandos enviados por Mamá desde cualquiera de sus teléfonos autorizados
  * (personal o corporativo) para aprobar/rechazar efectivo, consultar agenda o controlar el bot.
  */
@@ -393,6 +520,13 @@ export async function handleAdminWhatsAppCashAndAgendaCommand(
   const text = (incomingText || '').trim();
   if (!text) return false;
   const senderClean = normalizeWhatsAppPhone(fromPhone);
+
+  // 0. MENU / AYUDA / COMANDOS / PANEL -> Enviar guía fija del Bot de Autorización y Consulta
+  if (/^(?:menu|menú|ayuda|comandos|panel|guia|guía|inicio|admin|hola\s+bot|hola\s+mam[aá])$/i.test(text)) {
+    const guideMsg = await buildAdminFixedGuideMessage(env);
+    await sendWhatsAppText(env, senderClean, guideMsg);
+    return true;
+  }
 
   // 1. ACEPTAR / APROBAR EFE-101
   const acceptMatch = text.match(/^(?:aceptar|aprobar|confirmar|ok|si|sí)\s+(efe-\d+)$/i);

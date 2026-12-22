@@ -865,18 +865,21 @@ async function checkAndLoadAdminPanel() {
   const loginCard = document.getElementById('adminLoginCard');
   const dashboardContent = document.getElementById('adminDashboardContent');
 
-  if (!state.adminToken) {
-    loginCard.classList.remove('hidden');
-    dashboardContent.classList.add('hidden');
-    return;
-  }
-
   try {
+    const headers =
+      state.adminToken && state.adminToken !== 'COOKIE_SESSION'
+        ? { Authorization: `Bearer ${state.adminToken}` }
+        : {};
     const res = await fetch(`${API_BASE}/api/admin/verify`, {
-      headers: { Authorization: `Bearer ${state.adminToken}` },
+      credentials: 'same-origin',
+      headers,
     });
     if (!res.ok) {
       throw new Error('Sesión expirada');
+    }
+
+    if (!state.adminToken) {
+      state.adminToken = 'COOKIE_SESSION';
     }
 
     loginCard.classList.add('hidden');
@@ -898,6 +901,7 @@ async function checkAndLoadAdminPanel() {
 function startAdminChatPolling() {
   stopAdminChatPolling();
   state.chatPollingTimer = setInterval(() => {
+    if (document.hidden) return;
     const adminVisible = !document.getElementById('viewAdmin')?.classList.contains('hidden');
     const activeEl = document.activeElement;
     const isTypingReply = activeEl && activeEl.id && activeEl.id.startsWith('replyInput_');
@@ -917,14 +921,16 @@ function stopAdminChatPolling() {
 async function handleAdminLogin(event) {
   event.preventDefault();
   const pwd = document.getElementById('inputAdminPassword').value.trim();
+  const rememberMe = Boolean(document.getElementById('inputAdminRemember')?.checked ?? true);
   const errBox = document.getElementById('adminLoginError');
   errBox.classList.add('hidden');
 
   try {
     const res = await fetch(`${API_BASE}/api/admin/login`, {
       method: 'POST',
+      credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: pwd }),
+      body: JSON.stringify({ password: pwd, remember_me: rememberMe }),
     });
     const data = await res.json();
 
@@ -932,8 +938,10 @@ async function handleAdminLogin(event) {
       throw new Error(data.error || 'Clave incorrecta');
     }
 
-    state.adminToken = data.token;
-    sessionStorage.setItem('superlook_admin_token', data.token);
+    state.adminToken = data.token || 'COOKIE_SESSION';
+    if (data.token) {
+      sessionStorage.setItem('superlook_admin_token', data.token);
+    }
     document.getElementById('inputAdminPassword').value = '';
     await checkAndLoadAdminPanel();
   } catch (err) {
@@ -942,12 +950,73 @@ async function handleAdminLogin(event) {
   }
 }
 
-function handleAdminLogout() {
+async function handleAdminLogout() {
   stopAdminChatPolling();
+  try {
+    await fetch(`${API_BASE}/api/admin/logout`, {
+      method: 'POST',
+      credentials: 'same-origin',
+    });
+  } catch {
+    // Continuar cerrando sesión localmente
+  }
   state.adminToken = '';
   state.lastAdminChatsHash = '';
   sessionStorage.removeItem('superlook_admin_token');
-  checkAndLoadAdminPanel();
+  const loginCard = document.getElementById('adminLoginCard');
+  const dashboardContent = document.getElementById('adminDashboardContent');
+  if (loginCard) loginCard.classList.remove('hidden');
+  if (dashboardContent) dashboardContent.classList.add('hidden');
+}
+
+async function handleSendAdminWhatsAppGuide() {
+  if (!state.adminToken) return;
+  const btn = document.getElementById('btnSendAdminWppGuide');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ Enviando a WhatsApp...';
+  }
+
+  try {
+    const headers =
+      state.adminToken && state.adminToken !== 'COOKIE_SESSION'
+        ? { Authorization: `Bearer ${state.adminToken}` }
+        : {};
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/admin/whatsapp/enviar-guia`,
+      {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+      },
+      12000
+    );
+
+    if (!res.ok || !data.ok) {
+      const botUrl = data.whatsapp_bot_link || 'https://wa.me/573124597896?text=MENU';
+      const openNow = confirm(
+        `⚠️ WhatsApp no entregó el mensaje automático (${data.error || 'ventana de 24h cerrada'}).\n\n` +
+          `Esto pasa si Mamá no le ha escrito al bot (+57 312 459 7896) en las últimas 24 horas.\n\n` +
+          `¿Quieres abrir el chat del Bot ahora mismo con la palabra "MENU" lista para enviar y recibir la guía fija al instante?`
+      );
+      if (openNow) {
+        window.open(botUrl, '_blank', 'noopener');
+      }
+      return;
+    }
+
+    alert(
+      `✅ ¡Listo! ${data.mensaje || 'Guía fija enviada al WhatsApp de Mamá.'}\n\n` +
+        `📌 Dile a Mamá que mantenga presionado ese mensaje en WhatsApp y toque "Fijar" (y fije el chat arriba) para tener el Bot de Autorización y Consulta siempre presente.`
+    );
+  } catch (err) {
+    alert(`Error enviando guía por WhatsApp: ${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '📲 Enviar Guía a mi WhatsApp';
+    }
+  }
 }
 
 async function loadAdminData() {

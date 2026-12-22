@@ -8,10 +8,16 @@ import {
 import { notifyAdminPhonesText, sendWhatsAppTemplate } from '../services/whatsapp';
 import { buildClientCitaUrl } from '../services/security';
 import { parseChatSession } from '../services/gemini-bot';
-import { syncNotionBidirectional, NotionSyncSummary } from '../services/notion';
+import {
+  syncCitaToNotion,
+  syncNotionBidirectional,
+  NotionSyncSummary,
+} from '../services/notion';
+import { cancelExpiredUnpaidCitas } from '../services/availability';
 
 export interface RemindersExecutionSummary {
   checkedCount: number;
+  cancelledUnpaid6hCount: number;
   sent24hCount: number;
   sent2hCount: number;
   sentMaintenanceNails25dCount: number;
@@ -78,6 +84,7 @@ function detectMaintenanceCadence(
 
 /**
  * Ejecuta la tarea programada (Cron Trigger) para enviar:
+ * 0. Auto-cancelación de turnos PENDIENTE_PAGO con más de 6 horas sin pago.
  * 1. Recordatorios automáticos de 24 horas y 2 horas a citas próximas CONFIRMADA.
  * 2. Recordatorios automáticos de mantenimiento post-cita:
  *    - 25 días después para Manicura / Pedicura / Uñas
@@ -87,6 +94,17 @@ function detectMaintenanceCadence(
 export async function processScheduledReminders(
   env: Env
 ): Promise<RemindersExecutionSummary> {
+  // 0. Cancelar automáticamente turnos pendientes de pago con más de 6 horas sin pago
+  const unpaidCleanup = await cancelExpiredUnpaidCitas(env.DB, { minIntervalMs: 0 }).catch(() => ({
+    cancelledCount: 0,
+    cancelledIds: [] as string[],
+  }));
+  if (unpaidCleanup.cancelledIds.length > 0) {
+    await Promise.allSettled(
+      unpaidCleanup.cancelledIds.slice(0, 20).map((id) => syncCitaToNotion(env, id))
+    );
+  }
+
   // Sincronizar primero citas manuales que Mamá haya anotado en Notion antes de enviar recordatorios
   const notionSync = await syncNotionBidirectional(env, {
     minIntervalMs: 0,
@@ -319,6 +337,7 @@ export async function processScheduledReminders(
 
   return {
     checkedCount: citas.length,
+    cancelledUnpaid6hCount: unpaidCleanup.cancelledCount,
     sent24hCount,
     sent2hCount,
     sentMaintenanceNails25dCount,

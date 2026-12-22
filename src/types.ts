@@ -47,6 +47,8 @@ export type EstadoCita =
 export const CASH_PENDING_TX_MARKER = 'SOLICITUD_EFECTIVO_PENDIENTE';
 export const CASH_APPROVAL_HOLD_MINUTES = 120;
 export const ONLINE_PAYMENT_HOLD_MINUTES = 20;
+export const UNPAID_AUTO_CANCEL_HOURS = 6;
+export const UNPAID_EXPIRED_TX_MARKER = 'EXPIRADA_6H_SIN_PAGO';
 
 export function isPendingCashApprovalCita(cita: {
   estado?: string | null;

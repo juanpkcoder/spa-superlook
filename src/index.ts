@@ -129,7 +129,7 @@ app.use('*', async (c, next) => {
   c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
   c.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   c.header('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
-  if (c.req.path.startsWith('/api/')) {
+  if (c.req.path.startsWith('/api/') && !c.res.headers.has('Cache-Control')) {
     c.header('Cache-Control', 'no-store, max-age=0');
   }
 });

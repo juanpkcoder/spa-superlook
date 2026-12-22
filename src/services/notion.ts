@@ -142,6 +142,7 @@ export async function saveNotionConfigInDb(
     )
     .bind(NOTION_CONFIG_STORAGE_KEY, JSON.stringify(payload), payload.connectedAt)
     .run();
+  resetNotionMemoryThrottle();
 }
 
 export async function clearNotionConfigInDb(db: D1Database): Promise<void> {
@@ -149,6 +150,7 @@ export async function clearNotionConfigInDb(db: D1Database): Promise<void> {
     .prepare('DELETE FROM chat_sesiones WHERE telefono = ?1')
     .bind(NOTION_CONFIG_STORAGE_KEY)
     .run();
+  resetNotionMemoryThrottle();
 }
 
 export async function getNotionConnectionStatus(env: Env): Promise<{
@@ -725,6 +727,13 @@ function matchServicioByName(servicios: ServicioRow[], rawName: string): Servici
   return best || servicios[0];
 }
 
+let lastMemoryNotionPullAt = 0;
+let passiveNotionPullInFlight: Promise<NotionSyncSummary> | null = null;
+
+export function resetNotionMemoryThrottle(): void {
+  lastMemoryNotionPullAt = 0;
+}
+
 /**
  * Sincronización bidireccional:
  * 1. Trae citas creadas manualmente por Mamá en Notion (o editadas/aprobadas/reagendadas en Notion)
@@ -735,8 +744,42 @@ export async function syncNotionBidirectional(
   env: Env,
   options: { minIntervalMs?: number; includePush?: boolean } = {}
 ): Promise<NotionSyncSummary> {
+  const minInterval = options.minIntervalMs ?? 0;
+
+  // En consultas pasivas (ej. GET /api/disponibilidad bajo picos de clientas),
+  // evitar 2 consultas extra a Supabase + llamadas duplicadas a Notion dentro del intervalo activo.
+  if (minInterval > 0 && !options.includePush) {
+    if (lastMemoryNotionPullAt > 0 && Date.now() - lastMemoryNotionPullAt < minInterval) {
+      return {
+        configured: true,
+        pulledCreated: 0,
+        pulledUpdated: 0,
+        pulledApprovedCash: 0,
+        pulledRejectedCash: 0,
+        pushed: 0,
+        skipped: true,
+      };
+    }
+    if (passiveNotionPullInFlight) {
+      return passiveNotionPullInFlight;
+    }
+    const runPassive = executeSyncNotionBidirectional(env, options).finally(() => {
+      passiveNotionPullInFlight = null;
+    });
+    passiveNotionPullInFlight = runPassive;
+    return runPassive;
+  }
+
+  return executeSyncNotionBidirectional(env, options);
+}
+
+async function executeSyncNotionBidirectional(
+  env: Env,
+  options: { minIntervalMs?: number; includePush?: boolean } = {}
+): Promise<NotionSyncSummary> {
   const cfg = await resolveNotionConfig(env);
   if (cfg.source === 'none') {
+    lastMemoryNotionPullAt = Date.now();
     return {
       configured: false,
       pulledCreated: 0,
@@ -751,6 +794,7 @@ export async function syncNotionBidirectional(
   const syncState = await readNotionSyncState(env.DB);
   const minInterval = options.minIntervalMs ?? 0;
   if (minInterval > 0 && syncState.lastPullAt && Date.now() - syncState.lastPullAt < minInterval) {
+    lastMemoryNotionPullAt = syncState.lastPullAt;
     return {
       configured: true,
       pulledCreated: 0,
@@ -761,6 +805,8 @@ export async function syncNotionBidirectional(
       skipped: true,
     };
   }
+
+  lastMemoryNotionPullAt = Date.now();
 
   const dbId = normalizeNotionId(cfg.databaseId);
   let titlePropName = syncState.titlePropName;

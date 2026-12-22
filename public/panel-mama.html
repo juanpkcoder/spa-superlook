@@ -51,11 +51,25 @@
           </div>
         </div>
 
-        <form id="adminLoginForm" onsubmit="handleAdminLogin(event)">
+        <form id="adminLoginForm" onsubmit="handleAdminLogin(event)" autocomplete="on">
+          <input
+            type="text"
+            name="username"
+            autocomplete="username"
+            value="mama-superlook"
+            class="sr-only"
+            tabindex="-1"
+            aria-hidden="true"
+            readonly
+          />
           <div class="form-group">
             <label for="inputAdminPassword">PIN / Contraseña de Administración</label>
-            <input type="password" id="inputAdminPassword" class="form-control" placeholder="Ingresa tu clave privada" autocomplete="current-password" required />
+            <input type="password" id="inputAdminPassword" name="password" class="form-control" placeholder="Ingresa tu clave privada" autocomplete="current-password" required />
           </div>
+          <label class="checkbox-inline" style="margin-bottom:0.85rem;">
+            <input type="checkbox" id="inputAdminRemember" checked />
+            <span>🔒 Mantener mi sesión iniciada en este dispositivo (30 días, cookie segura cifrada)</span>
+          </label>
           <div id="adminLoginError" class="alert-error hidden"></div>
           <button type="submit" class="btn btn-primary btn-block btn-animated">
             🔓 Entrar a Mi Panel Privado
@@ -68,9 +82,13 @@
         <div class="admin-toolbar">
           <div>
             <h2>🩵 Control de Agenda, Notion y Métricas</h2>
-            <p class="card-subtitle">Alertas WhatsApp activas al <strong>573102319617</strong> · Puerta privada <code>/panel-mama</code></p>
+            <p class="card-subtitle">
+              Alertas WhatsApp activas al <strong>573102319617</strong> · Puerta privada <code>/panel-mama</code> ·
+              <a href="https://wa.me/573124597896?text=MENU" target="_blank" rel="noopener" style="color:var(--pink-700); font-weight:700;">💬 Abrir Bot en WhatsApp</a>
+            </p>
           </div>
           <div class="toolbar-actions">
+            <button type="button" id="btnSendAdminWppGuide" class="btn btn-success" onclick="handleSendAdminWhatsAppGuide()">📲 Enviar Guía a mi WhatsApp</button>
             <button type="button" id="btnSyncNotion" class="btn btn-primary" onclick="handleAdminNotionSync()">🗓️ Sincronizar Notion</button>
             <button type="button" class="btn btn-secondary" onclick="loadAdminData()">🔄 Actualizar</button>
             <button type="button" class="btn btn-danger-outline" onclick="handleAdminLogout()">Salir</button>
