@@ -506,6 +506,24 @@ export async function sendAdminFixedGuideToWhatsApp(env: Env): Promise<{
 }
 
 /**
+ * Responde siempre como Asistente Administrativo cuando Mamá escribe desde su WhatsApp
+ * autorizado un mensaje que no coincide con un comando específico, evitando que caiga al bot de clientas.
+ */
+export async function sendAdminFallbackReply(env: Env, fromPhone: string): Promise<void> {
+  const senderClean = normalizeWhatsAppPhone(fromPhone);
+  const guideMsg = await buildAdminFixedGuideMessage(env);
+  await sendWhatsAppText(
+    env,
+    senderClean,
+    `👩‍💼 *Modo Asistente Administrativo activo (Spa Superlook)*\n` +
+      `No identifiqué una acción exacta en ese mensaje, pero aquí tienes tus opciones rápidas (puedes escribirlas con o sin \`/\`):\n\n` +
+      guideMsg +
+      `\n\n🧪 _Si deseas probar el bot como si fueras clienta, escribe: *PROBAR BOT hola quiero manicure*_\n` +
+      `🗑️ _Para borrar un chat viejo y empezar de cero, escribe: *REINICIAR*_`
+  );
+}
+
+/**
  * Intercepta comandos enviados por Mamá desde cualquiera de sus teléfonos autorizados
  * (personal o corporativo) para aprobar/rechazar efectivo, consultar agenda o controlar el bot.
  */
@@ -518,22 +536,56 @@ export async function handleAdminWhatsAppCashAndAgendaCommand(
     return false;
   }
 
-  const text = (incomingText || '').trim();
+  const rawTrimmed = (incomingText || '').trim();
+  if (!rawTrimmed) return false;
+  const text = rawTrimmed.replace(/^[/\\!#]+/, '').trim();
   if (!text) return false;
+
   const senderClean = normalizeWhatsAppPhone(fromPhone);
   const norm = text
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[¿?¡!.,;:]+/g, ' ')
+    .replace(/[/\\¿?¡!.,;:*_#]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
   // Si Mamá quiere probar explícitamente el bot como clienta (ej. "quiero agendar manicure"), dejarlo pasar
   const isClientBookingIntent =
-    /\b(quiero\s+agendar|quiero\s+reservar|agendarme|reservarme|probar\s+bot)\b/.test(norm);
+    /\b(quiero\s+agendar|quiero\s+reservar|agendarme|reservarme|probar\s+bot|modo\s+clienta)\b/.test(norm);
 
-  // 0. MENU / AYUDA / COMANDOS / SALUDOS SIMPLES -> Responder como Asistente Administrativo de Mamá
+  // 0A. REINICIAR / BORRAR CHAT / EMPEZAR DE CERO (propio o de una clienta: "REINICIAR 3105551234")
+  const resetTargetMatch = norm.match(
+    /^(?:reiniciar|reset|limpiar|borrar|empezar de cero|nuevo chat)(?:\s+(?:chat|historial|memoria))?(?:\s+(\d{10,15}))?$/
+  );
+  if (resetTargetMatch) {
+    const targetPhone = resetTargetMatch[1]
+      ? normalizeWhatsAppPhone(resetTargetMatch[1])
+      : senderClean;
+
+    await env.DB.prepare('DELETE FROM chat_sesiones WHERE telefono = ?1')
+      .bind(targetPhone)
+      .run()
+      .catch(() => {});
+
+    if (targetPhone === senderClean) {
+      const guideMsg = await buildAdminFixedGuideMessage(env);
+      await sendWhatsAppText(
+        env,
+        senderClean,
+        `🧹 *¡Listo! Memoria del chat borrada desde cero.* Ya no recordaré conversaciones viejas de prueba.\n\n${guideMsg}`
+      );
+    } else {
+      await sendWhatsAppText(
+        env,
+        senderClean,
+        `🧹 *¡Listo!* Se borró el historial y memoria del chat de *+${targetPhone}*. Su próxima conversación empezará desde cero.`
+      );
+    }
+    return true;
+  }
+
+  // 0B. MENU / AYUDA / COMANDOS / SALUDOS SIMPLES -> Responder como Asistente Administrativo de Mamá
   if (
     /^(?:menu|ayuda|comandos|panel|guia|inicio|admin|asistente|hola|buenos dias|buenas tardes|buenas noches|hola asistente|hola bot|hola mama|que comandos hay|como funciona|que puedes hacer)$/.test(
       norm

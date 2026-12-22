@@ -1945,6 +1945,32 @@ apiRoutes.post('/admin/chats/:telefono/bot-mode', async (c) => {
   });
 });
 
+/**
+ * DELETE /api/admin/chats/:telefono
+ * PROTEGIDO (Solo Admin): Borra el historial y memoria de un chat para empezar desde cero.
+ */
+apiRoutes.delete('/admin/chats/:telefono', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  const telefono = c.req.param('telefono').replace(/\D/g, '');
+  if (!telefono || telefono.length < 10) {
+    return c.json({ ok: false, error: 'Número de teléfono inválido.' }, 400);
+  }
+
+  await c.env.DB.prepare('DELETE FROM chat_sesiones WHERE telefono = ?1')
+    .bind(telefono)
+    .run();
+
+  return c.json({
+    ok: true,
+    telefono,
+    mensaje: `Historial del chat +${telefono} reiniciado desde cero.`,
+  });
+});
+
 // ============================================================================
 // 6. GESTIÓN Y APROBACIÓN DE COTIZACIONES (PANEL PRIVADO DE MAMÁ)
 // ============================================================================

@@ -17,13 +17,17 @@ import {
 } from '../services/bold';
 import {
   downloadWhatsAppMediaAsBase64,
+  isAuthorizedAdminPhone,
   normalizeWhatsAppPhone,
   notifyAdminPhonesText,
   sendWhatsAppTemplate,
 } from '../services/whatsapp';
 import { handleIncomingWhatsAppMessage, parseChatSession } from '../services/gemini-bot';
 import { handleAdminWhatsAppQuoteCommand } from '../services/quotes';
-import { handleAdminWhatsAppCashAndAgendaCommand } from '../services/cash-requests';
+import {
+  handleAdminWhatsAppCashAndAgendaCommand,
+  sendAdminFallbackReply,
+} from '../services/cash-requests';
 import {
   syncCitaToNotion,
   syncNotionBidirectional,
@@ -571,9 +575,18 @@ webhookRoutes.post('/whatsapp', async (c) => {
 
     for (const task of incomingTasks) {
       try {
-        // 1A. Si el mensaje viene de alguno de los teléfonos autorizados de Mamá (personal o corporativo)
-        //     y es un comando de efectivo / agenda / bot (ej: "ACEPTAR EFE-101", "RECHAZAR EFE-101", "AGENDA HOY"):
-        if (!task.isImage) {
+        // 1. Si el mensaje viene de alguno de los teléfonos autorizados de Mamá (personal o corporativo)
+        if (!task.isImage && isAuthorizedAdminPhone(c.env, task.from)) {
+          // Permitir probar explícitamente el bot como clienta solo si escribe "PROBAR BOT ..." o "MODO CLIENTA ..."
+          const testClientMatch = task.text
+            .trim()
+            .match(/^[/\\]?(?:probar\s+bot|modo\s+clienta)\s+(.+)$/i);
+          if (testClientMatch) {
+            await handleIncomingWhatsAppMessage(c.env, task.from, testClientMatch[1].trim());
+            continue;
+          }
+
+          // 1A. Comandos administrativos de agenda, efectivo, caja, menú o reinicio (con o sin "/")
           const handledAsAdminCashOrAgenda = await handleAdminWhatsAppCashAndAgendaCommand(
             c.env,
             task.from,
@@ -592,6 +605,11 @@ webhookRoutes.post('/whatsapp', async (c) => {
           if (handledAsAdminQuote) {
             continue;
           }
+
+          // 1C. Nunca caer al bot de clientas por accidente desde el teléfono de Mamá:
+          //     responder siempre como su Asistente Administrativo con el menú rápido.
+          await sendAdminFallbackReply(c.env, task.from);
+          continue;
         }
 
         // 2. Si la clienta envió una FOTO, descargarla en base64 para que Gemini Vision la analice,

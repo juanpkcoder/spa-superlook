@@ -290,14 +290,14 @@ export async function createQuoteAndNotifyAdmin(
  * ajustar precio, rechazar o listar cotizaciones pendientes.
  */
 export function parseAdminQuoteCommand(rawText: string): ParsedAdminQuoteCommand | null {
-  const text = (rawText || '').trim();
+  const text = (rawText || '').trim().replace(/^[/\\!#]+/, '').trim();
   if (!text) return null;
 
   const norm = text
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[¿?¡!.,;:]+/g, ' ')
+    .replace(/[/\\¿?¡!.,;:*_#]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 

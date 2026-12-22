@@ -1606,10 +1606,16 @@ function renderAdminChats() {
               <strong>📱 +${safePhone}</strong>
               <div style="font-size:0.72rem; color:#667085;">Último msg: ${escapeHtml(formatDateTimeLocal(chat.updated_at))}</div>
             </div>
-            <button type="button" class="btn btn-sm ${chat.human_takeover ? 'btn-success' : 'btn-secondary'}"
-              onclick="toggleChatBotMode('${safePhone}', ${!chat.human_takeover})">
-              ${chat.human_takeover ? '✋ Atendiendo Mamá (Reactivar Bot)' : '🤖 Bot Activo (Pausar Bot)'}
-            </button>
+            <div style="display:flex; gap:0.35rem; flex-wrap:wrap; align-items:center;">
+              <button type="button" class="btn btn-sm ${chat.human_takeover ? 'btn-success' : 'btn-secondary'}"
+                onclick="toggleChatBotMode('${safePhone}', ${!chat.human_takeover})">
+                ${chat.human_takeover ? '✋ Atendiendo Mamá (Reactivar Bot)' : '🤖 Bot Activo (Pausar Bot)'}
+              </button>
+              <button type="button" class="btn btn-sm btn-danger-outline"
+                onclick="resetAdminChat('${safePhone}')" title="Borrar historial y empezar desde cero">
+                🧹 Reiniciar
+              </button>
+            </div>
           </div>
           <div class="chat-messages-box" data-chat-phone="${safePhone}">${messagesHtml || '<div class="empty-state">Sin mensajes</div>'}</div>
           <form class="chat-reply-row" onsubmit="sendAdminChatReply(event, '${safePhone}')">
@@ -1684,6 +1690,29 @@ async function toggleChatBotMode(telefono, pauseBot) {
       throw new Error(data.error || 'No se pudo cambiar el modo del Bot');
     }
     await loadAdminChats();
+  } catch (err) {
+    alert(`Error: ${err.message}`);
+  }
+}
+
+async function resetAdminChat(telefono) {
+  if (!confirm(`¿Borrar la memoria e historial del chat +${telefono} para que empiece desde cero?`)) {
+    return;
+  }
+  try {
+    const res = await fetch(`${API_BASE}/api/admin/chats/${encodeURIComponent(telefono)}`, {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      headers:
+        state.adminToken && state.adminToken !== 'COOKIE_SESSION'
+          ? { Authorization: `Bearer ${state.adminToken}` }
+          : {},
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'No se pudo reiniciar el chat');
+    }
+    await loadAdminChats(true);
   } catch (err) {
     alert(`Error: ${err.message}`);
   }
