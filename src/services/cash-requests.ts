@@ -440,8 +440,9 @@ export async function buildAdminFixedGuideMessage(env: Env): Promise<string> {
     `• *PRECIO COT-101 50000* → Dar valor exacto y avisar a la clienta\n` +
     `• *APROBAR COT-101* → Aprobar valor sugerido\n` +
     `• *RECHAZAR COT-101 motivo* → Rechazar solicitud\n\n` +
-    `📅 *CONSULTAR AGENDA Y CONTROLAR BOT*\n` +
-    `• *AGENDA HOY* / *AGENDA MAÑANA* → Ver tus citas del día\n` +
+    `📅 *CONSULTAR AGENDA, CAJA Y BOT*\n` +
+    `• *AGENDA HOY* / *MAÑANA* / *SEMANA* → Ver tus citas\n` +
+    `• *CAJA* (o *RESUMEN*) → Total vendido y pendientes de hoy\n` +
     `• *BOT 3105551234 OFF* / *ON* → Pausar o reactivar bot en un chat\n` +
     `• *MENU* (o *AYUDA*) → Volver a ver esta guía fija\n\n` +
     `📲 *Panel Privado Mamá:*\n${panelUrl}\n\n` +
@@ -520,18 +521,33 @@ export async function handleAdminWhatsAppCashAndAgendaCommand(
   const text = (incomingText || '').trim();
   if (!text) return false;
   const senderClean = normalizeWhatsAppPhone(fromPhone);
+  const norm = text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[¿?¡!.,;:]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 
-  // 0. MENU / AYUDA / COMANDOS / PANEL -> Enviar guía fija del Bot de Autorización y Consulta
-  if (/^(?:menu|menú|ayuda|comandos|panel|guia|guía|inicio|admin|hola\s+bot|hola\s+mam[aá])$/i.test(text)) {
+  // Si Mamá quiere probar explícitamente el bot como clienta (ej. "quiero agendar manicure"), dejarlo pasar
+  const isClientBookingIntent =
+    /\b(quiero\s+agendar|quiero\s+reservar|agendarme|reservarme|probar\s+bot)\b/.test(norm);
+
+  // 0. MENU / AYUDA / COMANDOS / SALUDOS SIMPLES -> Responder como Asistente Administrativo de Mamá
+  if (
+    /^(?:menu|ayuda|comandos|panel|guia|inicio|admin|asistente|hola|buenos dias|buenas tardes|buenas noches|hola asistente|hola bot|hola mama|que comandos hay|como funciona|que puedes hacer)$/.test(
+      norm
+    )
+  ) {
     const guideMsg = await buildAdminFixedGuideMessage(env);
     await sendWhatsAppText(env, senderClean, guideMsg);
     return true;
   }
 
-  // 1. ACEPTAR / APROBAR EFE-101
-  const acceptMatch = text.match(/^(?:aceptar|aprobar|confirmar|ok|si|sí)\s+(efe-\d+)$/i);
+  // 1. ACEPTAR / APROBAR EFE-101 (acepta espacio o guión: EFE-101 o EFE 101)
+  const acceptMatch = text.match(/^(?:aceptar|acepto|aprobar|aprobado|confirmar|ok|si|sí)\s+efe[\s-]?(\d+)$/i);
   if (acceptMatch) {
-    const code = acceptMatch[1].toUpperCase();
+    const code = `EFE-${acceptMatch[1]}`;
     const res = await resolveCashApprovalRequest(env, {
       citaIdOrCode: code,
       decision: 'APROBAR',
@@ -555,9 +571,9 @@ export async function handleAdminWhatsAppCashAndAgendaCommand(
   }
 
   // 2. RECHAZAR EFE-101 [motivo]
-  const rejectMatch = text.match(/^(?:rechazar|cancelar|denegar|no)\s+(efe-\d+)(?:\s+(.+))?$/i);
+  const rejectMatch = text.match(/^(?:rechazar|rechazo|cancelar|denegar|no)\s+efe[\s-]?(\d+)(?:\s+(.+))?$/i);
   if (rejectMatch) {
-    const code = rejectMatch[1].toUpperCase();
+    const code = `EFE-${rejectMatch[1]}`;
     const motivo = (rejectMatch[2] || '').trim();
     const res = await resolveCashApprovalRequest(env, {
       citaIdOrCode: code,
@@ -577,8 +593,13 @@ export async function handleAdminWhatsAppCashAndAgendaCommand(
     return true;
   }
 
-  // 3. Listar solicitudes de efectivo pendientes
-  if (/^(?:efectivo|solicitudes|efectivo\s+pendiente|ver\s+solicitudes)$/i.test(text)) {
+  // 3. Listar solicitudes de efectivo pendientes (comando corto o lenguaje natural)
+  if (
+    !isClientBookingIntent &&
+    (/^(?:efectivo|solicitudes|efectivo pendiente|ver solicitudes)$/.test(norm) ||
+      (/\b(efectivo|solicitudes)\b/.test(norm) &&
+        /\b(pendiente|pendientes|aprobar|hay|tengo|ver|cuales|quien|por aprobar)\b/.test(norm)))
+  ) {
     const { results } = await env.DB.prepare(
       `SELECT c.*, s.nombre AS servicio_nombre
        FROM citas c
@@ -613,10 +634,101 @@ export async function handleAdminWhatsAppCashAndAgendaCommand(
     return true;
   }
 
-  // 4. Consultar agenda de HOY o MAÑANA desde WhatsApp
-  const agendaMatch = text.match(/^agenda(?:\s+(hoy|ma[ñn]ana))?$/i);
-  if (agendaMatch) {
-    const isTomorrow = Boolean(agendaMatch[1] && /^ma/i.test(agendaMatch[1]));
+  // 3B. Consultar resumen / caja / ingresos de hoy
+  if (
+    !isClientBookingIntent &&
+    (/^(?:caja|resumen|ingresos|ventas|caja hoy|resumen hoy)$/.test(norm) ||
+      (/\b(caja|ingresos|vendido|ganado|resumen)\b/.test(norm) &&
+        /\b(hoy|dia|cuanto|como vamos|ver)\b/.test(norm)))
+  ) {
+    const todayYmd = getTodayBogotaYmd();
+    const { dayStartUtc, dayEndUtc } = getBogotaDayUtcBounds(todayYmd);
+    const { results } = await env.DB.prepare(
+      `SELECT c.estado, c.monto_total, c.metodo_pago, c.wompi_transaction_id
+       FROM citas c
+       WHERE c.fecha_hora_inicio >= ?1 AND c.fecha_hora_inicio <= ?2`
+    )
+      .bind(dayStartUtc, dayEndUtc)
+      .all<Pick<CitaConServicioRow, 'estado' | 'monto_total' | 'metodo_pago' | 'wompi_transaction_id'>>();
+
+    const rows = results || [];
+    const confirmadas = rows.filter((r) => r.estado === 'CONFIRMADA');
+    const totalHoy = confirmadas.reduce((acc, r) => acc + Number(r.monto_total || 0), 0);
+    const pendientesEfectivo = rows.filter((r) => isPendingCashApprovalCita(r)).length;
+    const quotes = await listQuotes(env);
+    const cotPendientes = quotes.filter((q) => q.estado === 'PENDIENTE').length;
+
+    await sendWhatsAppText(
+      env,
+      senderClean,
+      `💰 *Resumen de Hoy (${todayYmd}) · ${NOMBRE_OFICIAL_NEGOCIO}*\n\n` +
+        `• *Citas confirmadas hoy:* ${confirmadas.length}\n` +
+        `• *Total confirmado hoy:* ${formatCOP(totalHoy)}\n` +
+        `• *Efectivo por aprobar:* ${pendientesEfectivo}\n` +
+        `• *Cotizaciones pendientes:* ${cotPendientes}\n\n` +
+        `💡 Escribe *AGENDA HOY*, *EFECTIVO* o *COTIZACIONES* para ver el detalle.`
+    );
+    return true;
+  }
+
+  // 4. Consultar agenda de HOY, MAÑANA o SEMANA (comando corto O pregunta natural: "Hola, que tengo en la agenda hoy")
+  const wantsAgenda =
+    !isClientBookingIntent &&
+    (/^agenda(?:\s+(?:de\s+)?(hoy|manana|semana))?$/.test(norm) ||
+      /\b(agenda|citas|turnos|clientas)\b/.test(norm) &&
+        /\b(hoy|manana|semana|proximas|tengo|hay|ver|mostrar|dime|cuales|quien)\b/.test(norm) ||
+      /\b(que tengo|que hay)\b.*\b(hoy|manana|esta semana)\b/.test(norm));
+
+  if (wantsAgenda) {
+    const isWeek = /\b(semana|proximas|proximos|7 dias)\b/.test(norm);
+    const isTomorrow = !isWeek && /\bmanana\b/.test(norm);
+
+    if (isWeek) {
+      const startYmd = getTodayBogotaYmd();
+      const endYmd = getTodayBogotaYmd(Date.now() + 6 * 24 * 60 * 60 * 1000);
+      const { dayStartUtc } = getBogotaDayUtcBounds(startYmd);
+      const { dayEndUtc } = getBogotaDayUtcBounds(endYmd);
+
+      const { results } = await env.DB.prepare(
+        `SELECT c.*, s.nombre AS servicio_nombre
+         FROM citas c
+         LEFT JOIN servicios s ON s.id = c.servicio_id
+         WHERE c.fecha_hora_inicio >= ?1
+           AND c.fecha_hora_inicio <= ?2
+           AND c.estado IN ('CONFIRMADA', 'PENDIENTE_APROBACION', 'PENDIENTE_PAGO')
+         ORDER BY c.fecha_hora_inicio ASC
+         LIMIT 35`
+      )
+        .bind(dayStartUtc, dayEndUtc)
+        .all<CitaConServicioRow>();
+
+      const citas = (results || []).filter(
+        (c) => c.estado === 'CONFIRMADA' || isPendingCashApprovalCita(c)
+      );
+
+      if (citas.length === 0) {
+        await sendWhatsAppText(
+          env,
+          senderClean,
+          `📅 *Agenda Próximos 7 Días (${startYmd} a ${endYmd}) · ${NOMBRE_OFICIAL_NEGOCIO}*\nNo hay citas registradas para esta semana.`
+        );
+        return true;
+      }
+
+      const lines = citas.map((c) => {
+        const legible = formatBogotaDateTimeReadable(c.fecha_hora_inicio).replace(' (Colombia)', '');
+        const badge = isPendingCashApprovalCita(c) ? '⏳ Efectivo' : '✅';
+        return `• *${legible}* — ${c.cliente_nombre} | ${c.servicio_nombre || 'Servicio'} | ${formatCOP(c.monto_total)} ${badge}`;
+      });
+
+      await sendWhatsAppText(
+        env,
+        senderClean,
+        `📅 *Agenda Próximos 7 Días (${citas.length} cita/s)*\n\n${lines.join('\n')}`
+      );
+      return true;
+    }
+
     const targetYmd = getTodayBogotaYmd(Date.now() + (isTomorrow ? 24 * 60 * 60 * 1000 : 0));
     const { dayStartUtc, dayEndUtc } = getBogotaDayUtcBounds(targetYmd);
 
@@ -641,7 +753,7 @@ export async function handleAdminWhatsAppCashAndAgendaCommand(
       await sendWhatsAppText(
         env,
         senderClean,
-        `📅 *Agenda ${labelDia} · ${NOMBRE_OFICIAL_NEGOCIO}*\nNo hay citas registradas para este día.`
+        `📅 *Agenda ${labelDia} · ${NOMBRE_OFICIAL_NEGOCIO}*\nNo hay citas registradas para este día.\n\n💡 Puedes escribir *AGENDA MAÑANA*, *AGENDA SEMANA* o *MENU* para ver todos tus comandos.`
       );
       return true;
     }

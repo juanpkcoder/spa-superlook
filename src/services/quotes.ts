@@ -293,17 +293,29 @@ export function parseAdminQuoteCommand(rawText: string): ParsedAdminQuoteCommand
   const text = (rawText || '').trim();
   if (!text) return null;
 
-  // 1. Listar cotizaciones pendientes
-  if (/^(cotizaciones|pendientes|ver\s+cotizaciones)$/i.test(text)) {
+  const norm = text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[¿?¡!.,;:]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // 1. Listar cotizaciones pendientes (comando corto o pregunta natural)
+  if (
+    /^(cotizaciones|pendientes|ver cotizaciones|cotizaciones pendientes)$/.test(norm) ||
+    (/\bcotizaciones\b/.test(norm) &&
+      /\b(pendiente|pendientes|hay|tengo|ver|aprobar|cuales|quien)\b/.test(norm))
+  ) {
     return { type: 'LIST' };
   }
 
-  // 2. APROBAR COT-101 [nota]  o  OK COT-101  o  SI COT-101
+  // 2. APROBAR COT-101 [nota]  o  OK COT 101  o  SI COT-101
   const approveCodeMatch = text.match(
-    /^(?:aprobar|aprobado|ok|si|sí|confirmar)\s+(cot-\d+)(?:\s+(.+))?$/i
+    /^(?:aprobar|aprobado|ok|si|sí|confirmar)\s+cot[\s-]?(\d+)(?:\s+(.+))?$/i
   );
   if (approveCodeMatch) {
-    const code = approveCodeMatch[1].toUpperCase();
+    const code = `COT-${approveCodeMatch[1]}`;
     const rest = (approveCodeMatch[2] || '').trim();
     // Por si Mamá escribió "APROBAR COT-101 85000 nota"
     const restParts = rest.split(/\s+/);
@@ -323,16 +335,16 @@ export function parseAdminQuoteCommand(rawText: string): ParsedAdminQuoteCommand
     };
   }
 
-  // 3. PRECIO COT-101 85000 [nota]  o  COTIZAR COT-101 85000 [nota]  o  COT-101 85000 [nota]
+  // 3. PRECIO COT-101 85000 [nota]  o  COTIZAR COT 101 85000 [nota]  o  COT-101 85000 [nota]
   const priceCodeMatch = text.match(
-    /^(?:(?:precio|cotizar|valor|poner)\s+)?(cot-\d+)\s+(\$?[\d.,]+(?:\s*(?:k|mil))?)(?:\s+(.+))?$/i
+    /^(?:(?:precio|cotizar|valor|poner)\s+)?cot[\s-]?(\d+)\s+(\$?[\d.,]+(?:\s*(?:k|mil))?)(?:\s+(.+))?$/i
   );
   if (priceCodeMatch) {
     const priceCop = parseColombianPrice(priceCodeMatch[2]);
     if (priceCop) {
       return {
         type: 'PRECIO',
-        code: priceCodeMatch[1].toUpperCase(),
+        code: `COT-${priceCodeMatch[1]}`,
         priceCop,
         note: (priceCodeMatch[3] || '').trim() || undefined,
       };
@@ -341,12 +353,12 @@ export function parseAdminQuoteCommand(rawText: string): ParsedAdminQuoteCommand
 
   // 4. RECHAZAR COT-101 [motivo]
   const rejectCodeMatch = text.match(
-    /^(?:rechazar|cancelar|no)\s+(cot-\d+)(?:\s+(.+))?$/i
+    /^(?:rechazar|cancelar|no)\s+cot[\s-]?(\d+)(?:\s+(.+))?$/i
   );
   if (rejectCodeMatch) {
     return {
       type: 'RECHAZAR',
-      code: rejectCodeMatch[1].toUpperCase(),
+      code: `COT-${rejectCodeMatch[1]}`,
       note: (rejectCodeMatch[2] || '').trim() || undefined,
     };
   }
