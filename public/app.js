@@ -19,6 +19,7 @@ const state = {
   adminToken: sessionStorage.getItem('superlook_admin_token') || '',
   adminCitas: [],
   adminServicios: [],
+  adminExpenses: [],
   adminChats: [],
   adminQuotes: [],
   ocrDrafts: [],
@@ -26,6 +27,10 @@ const state = {
   chatPollingTimer: null,
   webChatHistory: [],
   adminGuideHistory: [],
+  adminSearchQuery: '',
+  adminCalendarYearMonth: '',
+  adminCalendarSelectedDay: '',
+  adminActiveSection: 'inicio',
 };
 
 function getAdminAuthHeaders(extraHeaders = {}) {
@@ -880,8 +885,25 @@ async function handleClientCancelCita(citaId, token, reembolso80, retencion20, i
     alert(
       data.requiere_reembolso
         ? `Cita cancelada correctamente.\nEstado: ${data.nuevo_estado}\nMonto a reembolsar (80%): ${formatCOP(data.monto_reembolso_80)}`
-        : `Solicitud/reserva cancelada correctamente. El horario quedó libre.`
+        : `Solicitud/reserva cancelada correctamente. El horario quedó libre y limpio en la agenda.`
     );
+    if (data.eliminada_de_agenda) {
+      const container = document.getElementById('clientCitaDetailBox');
+      if (container) {
+        container.innerHTML = `
+          <div class="cita-card">
+            <div class="admin-item-header">
+              <strong>Reserva Cancelada</strong>
+              <span class="status-badge status-CANCELADA">CANCELADA</span>
+            </div>
+            <p style="margin-top:0.6rem; color:var(--neutral-700); font-size:0.9rem;">
+              Tu solicitud/reserva fue cancelada y eliminada de la agenda para liberar el horario. Puedes agendar una nueva fecha cuando gustes 🌸.
+            </p>
+          </div>
+        `;
+      }
+      return;
+    }
     await fetchAndRenderPrivateCita(citaId, token);
   } catch (err) {
     alert(`Error: ${err.message}`);
@@ -1053,13 +1075,14 @@ async function loadAdminData() {
   if (!state.adminToken) return;
 
   try {
-    const [citasRes, srvRes] = await Promise.all([
-      fetch(`${API_BASE}/api/citas`, {
-        headers: { Authorization: `Bearer ${state.adminToken}` },
-      }),
-      fetch(`${API_BASE}/api/admin/servicios`, {
-        headers: { Authorization: `Bearer ${state.adminToken}` },
-      }),
+    const reqOpts = {
+      credentials: 'same-origin',
+      headers: getAdminAuthHeaders(),
+    };
+    const [citasRes, srvRes, gastosRes] = await Promise.all([
+      fetch(`${API_BASE}/api/citas`, reqOpts),
+      fetch(`${API_BASE}/api/admin/servicios`, reqOpts),
+      fetch(`${API_BASE}/api/admin/gastos`, reqOpts).catch(() => null),
     ]);
 
     if (citasRes.status === 401 || srvRes.status === 401) {
@@ -1069,18 +1092,26 @@ async function loadAdminData() {
 
     const citasData = await citasRes.json();
     const srvData = await srvRes.json();
+    const gastosData = gastosRes && gastosRes.ok ? await gastosRes.json().catch(() => ({})) : {};
 
     state.adminCitas = citasData.citas || [];
     state.adminServicios = srvData.servicios || [];
+    state.adminExpenses = Array.isArray(gastosData.gastos) ? gastosData.gastos : [];
+
+    initAdminCalendarDefaults();
+    initExpenseFormDefaults();
 
     renderAdminKpis();
     renderAdminPaymentBreakdown();
+    renderAdminCalendar();
+    renderAdminExpenses();
     renderAdminCashRequests();
     populateManualServiceDropdown();
     initOcrMonthDefault();
     renderAdminTurnosPorJornada();
     renderAdminCitas();
     renderAdminServices();
+    updateAdminSearchMatchesBar();
 
     const secondaryTasks = [
       loadAdminNotionStatus(),
@@ -1092,6 +1123,10 @@ async function loadAdminData() {
       secondaryTasks.push(loadPublicServices());
     }
     await Promise.all(secondaryTasks);
+
+    // Re-aplicar sección organizada (Resumen muestra Calendario + Turnos + alertas pendientes si existen)
+    switchAdminSection(state.adminActiveSection || 'inicio');
+    updateAdminSearchMatchesBar();
   } catch (err) {
     console.error('Error cargando datos admin:', err);
   }
@@ -1320,15 +1355,21 @@ function renderAdminCashRequests() {
   const badge = document.getElementById('adminCashPendingBadge');
   if (!container) return;
 
-  const pendingCash = state.adminCitas.filter(
+  const allPendingCash = state.adminCitas.filter(
     (c) => c.estado === 'PENDIENTE_APROBACION' || Boolean(c.es_solicitud_efectivo)
   );
   if (badge) {
-    badge.textContent = pendingCash.length > 0 ? `(${pendingCash.length})` : '';
+    badge.textContent = allPendingCash.length > 0 ? `(${allPendingCash.length})` : '';
   }
 
+  const pendingCash = allPendingCash.filter((c) => matchesCitaSearch(c));
+
   if (pendingCash.length === 0) {
-    container.innerHTML = `<div class="empty-state">No hay solicitudes de pago en efectivo pendientes por aprobar.</div>`;
+    container.innerHTML = `<div class="empty-state">${
+      state.adminSearchQuery
+        ? 'No hay solicitudes en efectivo que coincidan con tu búsqueda.'
+        : 'No hay solicitudes de pago en efectivo pendientes por aprobar.'
+    }</div>`;
     return;
   }
 
@@ -1431,12 +1472,29 @@ function renderAdminQuotes() {
 
   populateManualApprovedQuotesDropdown();
 
-  if (state.adminQuotes.length === 0) {
-    container.innerHTML = `<div class="empty-state">Aún no hay cotizaciones registradas. Cuando una clienta envíe una foto o pida cotizar un diseño o mantenimiento, aparecerá aquí y en tu WhatsApp personal.</div>`;
+  const qNorm = normalizeSearchText(state.adminSearchQuery);
+  const filteredQuotes = state.adminQuotes.filter((qt) =>
+    matchesTextQuery(qNorm, [
+      qt.code,
+      qt.cliente_nombre,
+      qt.cliente_telefono,
+      qt.categoria,
+      qt.mantenimiento_para,
+      qt.descripcion_diseno,
+      qt.servicio_nombre,
+    ])
+  );
+
+  if (filteredQuotes.length === 0) {
+    container.innerHTML = `<div class="empty-state">${
+      state.adminSearchQuery
+        ? 'No hay cotizaciones que coincidan con tu búsqueda.'
+        : 'Aún no hay cotizaciones registradas. Cuando una clienta envíe una foto o pida cotizar un diseño o mantenimiento, aparecerá aquí y en tu WhatsApp personal.'
+    }</div>`;
     return;
   }
 
-  container.innerHTML = state.adminQuotes
+  container.innerHTML = filteredQuotes
     .slice(0, 20)
     .map((q) => {
       const safeCode = escapeHtml(q.code);
@@ -1613,13 +1671,25 @@ function renderAdminChats() {
     if (inp.value) draftsByPhone.set(phone, inp.value);
   });
 
-  if (state.adminChats.length === 0) {
-    container.innerHTML =
-      `<div class="empty-state">Aún no hay conversaciones recibidas en el WhatsApp Business (+57 312 4597896). Apenas una clienta escriba, aparecerá aquí en tiempo real.</div>`;
+  const qNorm = normalizeSearchText(state.adminSearchQuery);
+  const filteredChats = state.adminChats.filter((chat) =>
+    matchesTextQuery(qNorm, [
+      chat.telefono,
+      chat.last_message,
+      ...(chat.turns || []).map((t) => t.text || ''),
+    ])
+  );
+
+  if (filteredChats.length === 0) {
+    container.innerHTML = `<div class="empty-state">${
+      state.adminSearchQuery
+        ? 'No hay chats de WhatsApp que coincidan con tu búsqueda.'
+        : 'Aún no hay conversaciones recibidas en el WhatsApp Business (+57 312 4597896). Apenas una clienta escriba, aparecerá aquí en tiempo real.'
+    }</div>`;
     return;
   }
 
-  container.innerHTML = state.adminChats
+  container.innerHTML = filteredChats
     .map((chat) => {
       const safePhone = escapeHtml(chat.telefono);
       const messagesHtml = (chat.turns || [])
@@ -1827,13 +1897,29 @@ function isMaintenanceServiceObj(srv) {
   return cat === 'mantenimiento' || nom === 'mantenimiento';
 }
 
+function isCustomServiceObj(srv) {
+  if (!srv) return false;
+  const cat = String(srv.categoria || '').trim().toLowerCase();
+  const nom = String(srv.nombre || '').trim().toLowerCase();
+  return cat === 'personalizado' || nom === 'servicio personalizado' || nom === 'personalizado';
+}
+
 function getMaintenanceServiceFromAdmin() {
   return state.adminServicios.find((s) => isMaintenanceServiceObj(s)) || null;
+}
+
+function getCustomServiceFromAdmin() {
+  return state.adminServicios.find((s) => isCustomServiceObj(s)) || null;
 }
 
 function getManualMaintenanceSelectValue() {
   const mantSrv = getMaintenanceServiceFromAdmin();
   return mantSrv ? String(mantSrv.id) : 'MANTENIMIENTO';
+}
+
+function getManualCustomSelectValue() {
+  const customSrv = getCustomServiceFromAdmin();
+  return customSrv ? String(customSrv.id) : 'PERSONALIZADO';
 }
 
 function populateManualServiceDropdown() {
@@ -1844,17 +1930,24 @@ function populateManualServiceDropdown() {
   }
   if (!select) return;
 
-  const mantSrv = getMaintenanceServiceFromAdmin();
-  const mantVal = mantSrv ? String(mantSrv.id) : 'MANTENIMIENTO';
-  const activos = state.adminServicios.filter((s) => s.activo === 1 && !isMaintenanceServiceObj(s));
+  const customVal = getManualCustomSelectValue();
+  const mantVal = getManualMaintenanceSelectValue();
+  const isSpecial = (s) => isMaintenanceServiceObj(s) || isCustomServiceObj(s);
+  const activos = state.adminServicios.filter((s) => s.activo === 1 && !isSpecial(s));
   const normales =
     activos.length > 0
       ? activos
-      : state.adminServicios.filter((s) => !isMaintenanceServiceObj(s));
+      : state.adminServicios.filter((s) => !isSpecial(s));
   const currentVal = select.value;
 
+  const customOptionHtml = `
+    <option value="${escapeHtml(customVal)}" data-price="0" data-custom="1" data-maintenance="0">
+      ✨ [Personalizado] Servicio Personalizado — Escribir qué realizarás y valor
+    </option>
+  `;
+
   const mantOptionHtml = `
-    <option value="${escapeHtml(mantVal)}" data-price="0" data-maintenance="1">
+    <option value="${escapeHtml(mantVal)}" data-price="0" data-custom="0" data-maintenance="1">
       🛠️ [Mantenimiento] Mantenimiento — Valor acordado en cotización
     </option>
   `;
@@ -1862,14 +1955,14 @@ function populateManualServiceDropdown() {
   const normalOptionsHtml = normales
     .map(
       (s, idx) => `
-      <option value="${s.id}" data-price="${s.precio_cop}" data-maintenance="0" ${idx === 0 ? 'selected' : ''}>
+      <option value="${s.id}" data-price="${s.precio_cop}" data-custom="0" data-maintenance="0" ${idx === 0 ? 'selected' : ''}>
         [${escapeHtml(s.categoria || 'General')}] ${escapeHtml(s.nombre)} — ${formatCOP(s.precio_cop)}
       </option>
     `
     )
     .join('');
 
-  select.innerHTML = mantOptionHtml + normalOptionsHtml;
+  select.innerHTML = customOptionHtml + mantOptionHtml + normalOptionsHtml;
 
   const validValues = new Set(Array.from(select.options).map((o) => o.value));
   if (currentVal && validValues.has(currentVal)) {
@@ -1879,7 +1972,7 @@ function populateManualServiceDropdown() {
     select.value = String(normales[0].id);
     onManualServiceChange();
   } else {
-    select.value = mantVal;
+    select.value = customVal;
     onManualServiceChange();
   }
 
@@ -1937,20 +2030,51 @@ function onManualServiceChange(options = {}) {
   const montoLabel = document.getElementById('manMontoLabel');
   const montoHint = document.getElementById('manMontoHint');
   const maintBox = document.getElementById('manMantenimientoBox');
+  const boxTitle = document.getElementById('manHelperBoxTitle');
+  const detalleLabel = document.getElementById('manDetalleLabel');
+  const detalleInput = document.getElementById('manDetalleMantenimiento');
+  const durGroup = document.getElementById('manDuracionCustomGroup');
   if (!select || !montoInput) return;
 
   const opt = select.options[select.selectedIndex];
+  const isCustom = Boolean(opt && opt.dataset.custom === '1');
   const isMaint = Boolean(opt && opt.dataset.maintenance === '1');
+  const isFlexible = isCustom || isMaint;
   const price = opt ? Number(opt.dataset.price || 0) : 0;
 
   if (maintBox) {
-    maintBox.classList.toggle('hidden', !isMaint);
+    maintBox.classList.toggle('hidden', !isFlexible);
   }
   if (montoHint) {
-    montoHint.classList.toggle('hidden', !isMaint);
+    montoHint.classList.toggle('hidden', !isFlexible);
+    montoHint.textContent = isCustom
+      ? '💡 Escribe abajo qué servicio vas a hacer y pon aquí el valor acordado con la clienta.'
+      : '💡 Ingresa el valor acordado en la cotización con la clienta (o cárgala abajo en 1 toque).';
+  }
+  if (durGroup) {
+    durGroup.classList.toggle('hidden', !isFlexible);
   }
 
-  if (isMaint) {
+  if (isCustom) {
+    if (boxTitle) boxTitle.textContent = '✨ Servicio Personalizado · Escribe qué realizarás y su valor';
+    if (detalleLabel) detalleLabel.textContent = '¿Qué servicio o trabajo vas a hacer? (Obligatorio)';
+    if (detalleInput) {
+      detalleInput.required = true;
+      detalleInput.placeholder = 'Ej: Balayage cabello largo + corte + ondas, Diseño uñas 3D...';
+    }
+    if (montoLabel) montoLabel.textContent = 'Valor Acordado del Servicio (COP)';
+    montoInput.placeholder = 'Ej: 180000 (valor acordado)';
+    if (!options.preserveMonto) {
+      montoInput.value = '';
+    }
+    populateManualApprovedQuotesDropdown();
+  } else if (isMaint) {
+    if (boxTitle) boxTitle.textContent = '🛠️ Detalles de Mantenimiento & Valor Cotizado';
+    if (detalleLabel) detalleLabel.textContent = '¿Para qué es el mantenimiento? (Opcional)';
+    if (detalleInput) {
+      detalleInput.required = false;
+      detalleInput.placeholder = 'Ej: Uñas acrílicas, Retoque keratina, Pestañas...';
+    }
     if (montoLabel) montoLabel.textContent = 'Valor Acordado en Cotización (COP)';
     montoInput.placeholder = 'Ej: 50000 (valor acordado en cotización)';
     if (!options.preserveMonto) {
@@ -1958,12 +2082,12 @@ function onManualServiceChange(options = {}) {
     }
     populateManualApprovedQuotesDropdown();
   } else {
+    if (detalleInput) detalleInput.required = false;
     if (montoLabel) montoLabel.textContent = 'Valor Recibido (COP)';
     montoInput.placeholder = 'Ej: 120000';
     if (!options.preserveMonto && price > 0) {
       montoInput.value = String(price);
     }
-    const detalleInput = document.getElementById('manDetalleMantenimiento');
     const cotCodeInput = document.getElementById('manCotizacionCode');
     const cotSelect = document.getElementById('manCotizacionSelect');
     if (!options.preserveMonto) {
@@ -2092,18 +2216,25 @@ async function handleAdminManualBooking(event) {
   const srvSelect = document.getElementById('manServicio');
   const rawServicioVal = srvSelect ? srvSelect.value : '';
   const selectedOpt = srvSelect ? srvSelect.options[srvSelect.selectedIndex] : null;
+  const isCustom = Boolean(selectedOpt && selectedOpt.dataset.custom === '1');
   const isMaint = Boolean(selectedOpt && selectedOpt.dataset.maintenance === '1');
+  const isFlexible = isCustom || isMaint;
   const servicioIdPayload =
-    rawServicioVal === 'MANTENIMIENTO' ? 'MANTENIMIENTO' : Number(rawServicioVal);
+    rawServicioVal === 'PERSONALIZADO' || rawServicioVal === 'MANTENIMIENTO'
+      ? rawServicioVal
+      : Number(rawServicioVal);
   const montoTotal = Number(document.getElementById('manMonto').value);
   const fecha = document.getElementById('manFecha').value;
   const hora = document.getElementById('manHora').value || '10:00';
   const metodoPago = document.getElementById('manMetodoPago').value || 'EFECTIVO';
   const estado = document.getElementById('manEstado').value || 'CONFIRMADA';
   const referenciaPago = document.getElementById('manReferencia').value.trim();
-  const detalleServicio = isMaint
+  const detalleServicio = isFlexible
     ? (document.getElementById('manDetalleMantenimiento')?.value || '').trim()
     : '';
+  const duracionMinutos = isFlexible
+    ? Number(document.getElementById('manDuracionCustom')?.value || 60)
+    : undefined;
   const cotizacionCode = (document.getElementById('manCotizacionCode')?.value || '').trim();
   const notificarWpp = Boolean(document.getElementById('manNotificarWpp')?.checked);
 
@@ -2112,8 +2243,18 @@ async function handleAdminManualBooking(event) {
     return;
   }
 
-  if (isMaint && (!Number.isFinite(montoTotal) || montoTotal < 1000)) {
-    alert('Ingresa el valor acordado en la cotización para el mantenimiento (mínimo $1.000 COP).');
+  if (isCustom && !detalleServicio) {
+    alert('Escribe qué servicio o trabajo vas a realizar en el Servicio Personalizado.');
+    document.getElementById('manDetalleMantenimiento')?.focus();
+    return;
+  }
+
+  if (isFlexible && (!Number.isFinite(montoTotal) || montoTotal < 1000)) {
+    alert(
+      isCustom
+        ? 'Ingresa el valor acordado para este Servicio Personalizado (mínimo $1.000 COP).'
+        : 'Ingresa el valor acordado en la cotización para el mantenimiento (mínimo $1.000 COP).'
+    );
     document.getElementById('manMonto')?.focus();
     return;
   }
@@ -2124,15 +2265,14 @@ async function handleAdminManualBooking(event) {
   try {
     const res = await fetch(`${API_BASE}/api/admin/citas`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${state.adminToken}`,
-      },
+      credentials: 'same-origin',
+      headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         cliente_nombre: nombre,
         cliente_telefono: telefono,
         servicio_id: servicioIdPayload,
         monto_total: montoTotal,
+        duracion_minutos: duracionMinutos,
         fecha_hora_inicio: `${fecha}T${hora}:00-05:00`,
         metodo_pago: metodoPago,
         estado,
@@ -2150,6 +2290,8 @@ async function handleAdminManualBooking(event) {
     document.getElementById('adminManualBookingForm').reset();
     document.getElementById('manFecha').value = fecha;
     document.getElementById('manHora').value = '10:00';
+    const durCustomEl = document.getElementById('manDuracionCustom');
+    if (durCustomEl) durCustomEl.value = '60';
     const cotCodeEl = document.getElementById('manCotizacionCode');
     if (cotCodeEl) cotCodeEl.value = '';
     document
@@ -2438,12 +2580,705 @@ async function handleAdminGuideSubmit(event) {
   }
 }
 
+// ============================================================================
+// 4C. BUSCADOR GLOBAL INTELIGENTE, CALENDARIO DE INGRESOS Y CONTROL DE GASTOS
+// ============================================================================
+
+function formatCompactCop(amount) {
+  const val = Math.round(Number(amount || 0));
+  const abs = Math.abs(val);
+  const sign = val < 0 ? '-' : '';
+  if (abs >= 1_000_000) {
+    const m = abs / 1_000_000;
+    return `${sign}$${m % 1 === 0 ? m.toFixed(0) : m.toFixed(1)}M`;
+  }
+  if (abs >= 1_000) {
+    return `${sign}$${Math.round(abs / 1_000)}k`;
+  }
+  return `${sign}$${abs}`;
+}
+
+function getBogotaDateOffsetYmd(daysOffset = 0) {
+  const bogotaMs = Date.now() - 5 * 60 * 60 * 1000 + daysOffset * 24 * 60 * 60 * 1000;
+  return new Date(bogotaMs).toISOString().slice(0, 10);
+}
+
+function matchesTextQuery(needleNorm, fields) {
+  if (!needleNorm) return true;
+  const hay = normalizeSearchText(fields.filter(Boolean).join(' '));
+  return hay.includes(needleNorm);
+}
+
+function matchesCitaSearch(cita) {
+  const q = normalizeSearchText(state.adminSearchQuery);
+  if (!q) return true;
+  const { ymd, hhmm } = getBogotaHourAndYmd(cita.fecha_hora_inicio);
+  return matchesTextQuery(q, [
+    cita.cliente_nombre,
+    cita.cliente_telefono,
+    cita.servicio_nombre,
+    cita.servicio_categoria,
+    cita.wompi_reference,
+    cita.wompi_transaction_id,
+    cita.metodo_pago,
+    cita.estado,
+    cita.completada ? 'completada historial' : '',
+    ymd,
+    hhmm,
+  ]);
+}
+
+function matchesExpenseSearch(gasto) {
+  const q = normalizeSearchText(state.adminSearchQuery);
+  if (!q) return true;
+  return matchesTextQuery(q, [
+    gasto.id,
+    gasto.concepto,
+    gasto.categoria,
+    gasto.nota,
+    gasto.metodo_pago,
+    gasto.fecha_ymd,
+    String(gasto.monto_cop || ''),
+  ]);
+}
+
+function handleAdminGlobalSearchInput(rawValue) {
+  state.adminSearchQuery = String(rawValue || '').trim();
+  const clearBtn = document.getElementById('btnClearAdminSearch');
+  if (clearBtn) {
+    clearBtn.classList.toggle('hidden', !state.adminSearchQuery);
+  }
+  renderAdminTurnosPorJornada();
+  renderAdminCitas();
+  renderAdminExpenses();
+  renderAdminCashRequests();
+  renderAdminQuotes();
+  renderAdminChats();
+  renderAdminServices();
+  updateAdminSearchMatchesBar();
+}
+
+function clearAdminGlobalSearch() {
+  const input = document.getElementById('adminGlobalSearch');
+  if (input) input.value = '';
+  handleAdminGlobalSearchInput('');
+}
+
+function updateAdminSearchMatchesBar() {
+  const strip = document.getElementById('adminSearchMatchesStrip');
+  if (!strip) return;
+  const q = normalizeSearchText(state.adminSearchQuery);
+  if (!q) {
+    strip.classList.add('hidden');
+    strip.innerHTML = '';
+    return;
+  }
+
+  const turnosCount = state.adminCitas.filter(
+    (c) => matchesAdminStatusFilter(c, 'TODOS', true) && matchesCitaSearch(c)
+  ).length;
+  const ticketsCount = state.adminCitas.filter((c) => matchesCitaSearch(c)).length;
+  const gastosCount = state.adminExpenses.filter((g) => matchesExpenseSearch(g)).length;
+  const quotesCount = state.adminQuotes.filter((qt) =>
+    matchesTextQuery(q, [
+      qt.code,
+      qt.cliente_nombre,
+      qt.cliente_telefono,
+      qt.categoria,
+      qt.mantenimiento_para,
+      qt.descripcion_diseno,
+      qt.servicio_nombre,
+    ])
+  ).length;
+  const chatsCount = state.adminChats.filter((ch) =>
+    matchesTextQuery(q, [ch.telefono, ch.last_message])
+  ).length;
+  const total = turnosCount + ticketsCount + gastosCount + quotesCount + chatsCount;
+
+  const chips = [
+    turnosCount > 0
+      ? `<button type="button" class="quick-tag-pill active" onclick="switchAdminSection('turnos')">🌅 ${turnosCount} turno(s)</button>`
+      : '',
+    ticketsCount > 0
+      ? `<button type="button" class="quick-tag-pill active" onclick="switchAdminSection('tickets')">🎟️ ${ticketsCount} en historial</button>`
+      : '',
+    gastosCount > 0
+      ? `<button type="button" class="quick-tag-pill active" onclick="switchAdminSection('gastos')">💸 ${gastosCount} gasto(s)</button>`
+      : '',
+    quotesCount > 0
+      ? `<button type="button" class="quick-tag-pill active" onclick="switchAdminSection('cotizaciones')">💅 ${quotesCount} cotización(es)</button>`
+      : '',
+    chatsCount > 0
+      ? `<button type="button" class="quick-tag-pill active" onclick="switchAdminSection('chats')">💬 ${chatsCount} chat(s)</button>`
+      : '',
+  ].filter(Boolean);
+
+  strip.classList.remove('hidden');
+  strip.innerHTML =
+    total > 0
+      ? `<span class="search-matches-label">Resultados para "${escapeHtml(state.adminSearchQuery)}":</span> ${chips.join('')}`
+      : `<span class="search-matches-label">No encontramos coincidencias para "${escapeHtml(state.adminSearchQuery)}".</span>`;
+}
+
+function quickFilterAdminDay(which) {
+  const ymd = which === 'tomorrow' ? getBogotaDateOffsetYmd(1) : getBogotaDateOffsetYmd(0);
+  const dateFilter = document.getElementById('adminFilterFecha');
+  const estadoFilter = document.getElementById('adminFilterEstado');
+  if (dateFilter) dateFilter.value = ymd;
+  if (estadoFilter) estadoFilter.value = 'TODOS';
+  switchAdminSection('turnos');
+  renderAdminTurnosPorJornada();
+  document.getElementById('adminSecTurnos')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function quickFilterAdminCompleted() {
+  const estadoFilter = document.getElementById('adminFilterEstado');
+  const dateFilter = document.getElementById('adminFilterFecha');
+  if (estadoFilter) estadoFilter.value = 'COMPLETADA';
+  if (dateFilter) dateFilter.value = '';
+  switchAdminSection('tickets');
+  renderAdminTurnosPorJornada();
+  renderAdminCitas();
+  document.getElementById('adminSecTickets')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function openExpenseTabForDate(ymd) {
+  switchAdminSection('gastos');
+  const fechaEl = document.getElementById('gasFecha');
+  if (fechaEl) fechaEl.value = ymd || getTodayBogotaYmd();
+  document.getElementById('adminSecGastos')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  document.getElementById('gasConcepto')?.focus();
+}
+
+function openTurnosForDate(ymd) {
+  const dateFilter = document.getElementById('adminFilterFecha');
+  const estadoFilter = document.getElementById('adminFilterEstado');
+  if (dateFilter) dateFilter.value = ymd;
+  if (estadoFilter) estadoFilter.value = 'TODOS';
+  switchAdminSection('turnos');
+  renderAdminTurnosPorJornada();
+  document.getElementById('adminSecTurnos')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function openManualBookingForDate(ymd) {
+  switchAdminSection('caja');
+  const fechaEl = document.getElementById('manFecha');
+  if (fechaEl) fechaEl.value = ymd;
+  document.getElementById('adminSecCaja')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  document.getElementById('manNombre')?.focus();
+}
+
+// ============================================================================
+// 4D. CALENDARIO INTERACTIVO DE DÍAS ATENDIDOS, INGRESOS Y BALANCE DE CAJA
+// ============================================================================
+
+function initAdminCalendarDefaults() {
+  const today = getTodayBogotaYmd();
+  if (!state.adminCalendarYearMonth) {
+    state.adminCalendarYearMonth = today.slice(0, 7);
+  }
+  if (!state.adminCalendarSelectedDay) {
+    state.adminCalendarSelectedDay = today;
+  }
+}
+
+function changeAdminCalendarMonth(delta) {
+  initAdminCalendarDefaults();
+  const [yStr, mStr] = state.adminCalendarYearMonth.split('-');
+  const d = new Date(Date.UTC(Number(yStr), Number(mStr) - 1 + delta, 1));
+  const nextYm = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+  state.adminCalendarYearMonth = nextYm;
+  const today = getTodayBogotaYmd();
+  state.adminCalendarSelectedDay = today.startsWith(nextYm) ? today : `${nextYm}-01`;
+  renderAdminCalendar();
+}
+
+function jumpAdminCalendarToday() {
+  const today = getTodayBogotaYmd();
+  state.adminCalendarYearMonth = today.slice(0, 7);
+  state.adminCalendarSelectedDay = today;
+  renderAdminCalendar();
+}
+
+function selectAdminCalendarDay(ymd) {
+  state.adminCalendarSelectedDay = ymd;
+  renderAdminCalendar();
+}
+
+function formatReadableBogotaDay(ymd) {
+  if (!ymd) return '';
+  const d = new Date(`${ymd}T12:00:00-05:00`);
+  if (Number.isNaN(d.getTime())) return ymd;
+  const str = d.toLocaleDateString('es-CO', {
+    timeZone: 'America/Bogota',
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  });
+  return str.charAt(0).toUpperCase() + str.slice(1);
+}
+
+function renderAdminCalendar() {
+  const gridEl = document.getElementById('adminCalGrid');
+  const monthLabelEl = document.getElementById('adminCalMonthLabel');
+  const statsEl = document.getElementById('adminCalMonthStats');
+  const detailEl = document.getElementById('adminCalDayDetail');
+  if (!gridEl) return;
+
+  initAdminCalendarDefaults();
+  const ym = state.adminCalendarYearMonth;
+  const [yearNum, monthNum] = ym.split('-').map(Number);
+  const todayYmd = getTodayBogotaYmd();
+
+  const monthNames = [
+    'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
+    'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre',
+  ];
+  if (monthLabelEl) {
+    monthLabelEl.textContent = `${monthNames[(monthNum - 1) % 12]} ${yearNum}`;
+  }
+
+  // Agrupar citas (confirmadas/completadas + retenciones 20% por cancelación pagada) y gastos por YYYY-MM-DD
+  const byDay = new Map();
+  const ensureDay = (ymd) => {
+    if (!byDay.has(ymd)) {
+      byDay.set(ymd, {
+        revenue: 0,
+        expenses: 0,
+        confirmedCount: 0,
+        completedCount: 0,
+        citas: [],
+        gastos: [],
+        methods: { EFECTIVO: 0, QR: 0, TRANSFERENCIA: 0, ONLINE: 0 },
+      });
+    }
+    return byDay.get(ymd);
+  };
+
+  let monthRevenue = 0;
+  let monthExpenses = 0;
+  let monthConfirmedCount = 0;
+  let monthCompletedCount = 0;
+  const monthMethods = { EFECTIVO: 0, QR: 0, TRANSFERENCIA: 0, ONLINE: 0 };
+
+  (state.adminCitas || []).forEach((c) => {
+    const { ymd } = getBogotaHourAndYmd(c.fecha_hora_inicio);
+    if (!ymd || !ymd.startsWith(ym)) return;
+    if (c.estado === 'CANCELADA' || c.estado === 'RECHAZADA') return;
+
+    const entry = ensureDay(ymd);
+    if (c.estado === 'CONFIRMADA') {
+      const amount = Number(c.monto_total || 0);
+      entry.revenue += amount;
+      entry.confirmedCount += 1;
+      if (c.completada) entry.completedCount += 1;
+      entry.citas.push(c);
+
+      const mGroup = classifyPaymentMethod(c.metodo_pago).group;
+      entry.methods[mGroup] = (entry.methods[mGroup] || 0) + amount;
+      monthMethods[mGroup] = (monthMethods[mGroup] || 0) + amount;
+
+      monthRevenue += amount;
+      monthConfirmedCount += 1;
+      if (c.completada) monthCompletedCount += 1;
+    } else if (c.estado === 'REEMBOLSO_MANUAL_PENDIENTE' || c.estado === 'REEMBOLSADA') {
+      const ret20 = Math.max(0, Number(c.monto_total || 0) - Number(c.monto_reembolso_80 || 0));
+      entry.revenue += ret20;
+      entry.citas.push(c);
+      monthRevenue += ret20;
+    }
+  });
+
+  (state.adminExpenses || []).forEach((g) => {
+    if (!g.fecha_ymd || !g.fecha_ymd.startsWith(ym)) return;
+    const entry = ensureDay(g.fecha_ymd);
+    const amount = Number(g.monto_cop || 0);
+    entry.expenses += amount;
+    entry.gastos.push(g);
+    monthExpenses += amount;
+  });
+
+  const attendedDaysCount = Array.from(byDay.values()).filter((d) => d.confirmedCount > 0).length;
+  const monthNet = monthRevenue - monthExpenses;
+
+  if (statsEl) {
+    statsEl.innerHTML = `
+      <div class="cal-stat-box cal-stat-income">
+        <div class="cal-stat-label">💰 Ingresos del Mes</div>
+        <div class="cal-stat-val">${formatCOP(monthRevenue)}</div>
+        <div class="cal-stat-sub">💵 ${formatCompactCop(monthMethods.EFECTIVO)} · 📲 ${formatCompactCop(monthMethods.QR)} · 🏦 ${formatCompactCop(monthMethods.TRANSFERENCIA)} · 💳 ${formatCompactCop(monthMethods.ONLINE)}</div>
+      </div>
+      <div class="cal-stat-box cal-stat-expense">
+        <div class="cal-stat-label">💸 Gastos del Mes</div>
+        <div class="cal-stat-val">${formatCOP(monthExpenses)}</div>
+        <div class="cal-stat-sub">${(state.adminExpenses || []).filter((g) => g.fecha_ymd?.startsWith(ym)).length} gasto(s) registrado(s)</div>
+      </div>
+      <div class="cal-stat-box cal-stat-net">
+        <div class="cal-stat-label">✨ Caja Neta del Mes</div>
+        <div class="cal-stat-val" style="color:${monthNet >= 0 ? '#137333' : '#b42318'};">${formatCOP(monthNet)}</div>
+        <div class="cal-stat-sub">Ingresos menos gastos</div>
+      </div>
+      <div class="cal-stat-box cal-stat-days">
+        <div class="cal-stat-label">✅ Días Atendidos</div>
+        <div class="cal-stat-val">${attendedDaysCount} día(s)</div>
+        <div class="cal-stat-sub">${monthConfirmedCount} cita(s) · 🏁 ${monthCompletedCount} completada(s)</div>
+      </div>
+    `;
+  }
+
+  // Calcular celdas del mes (lunes = 0 ... domingo = 6)
+  const firstDayDate = new Date(Date.UTC(yearNum, monthNum - 1, 1));
+  const startOffset = (firstDayDate.getUTCDay() + 6) % 7;
+  const daysInMonth = new Date(Date.UTC(yearNum, monthNum, 0)).getUTCDate();
+
+  let cellsHtml = '';
+  for (let i = 0; i < startOffset; i++) {
+    cellsHtml += `<div class="cal-day-cell cal-day-empty" aria-hidden="true"></div>`;
+  }
+
+  for (let day = 1; day <= daysInMonth; day++) {
+    const ymd = `${ym}-${String(day).padStart(2, '0')}`;
+    const info = byDay.get(ymd);
+    const isToday = ymd === todayYmd;
+    const isSelected = ymd === state.adminCalendarSelectedDay;
+    const hasAttended = Boolean(info && (info.completedCount > 0 || (info.confirmedCount > 0 && ymd <= todayYmd)));
+    const hasUpcoming = Boolean(info && info.confirmedCount > 0 && ymd > todayYmd);
+    const hasExpensesOnly = Boolean(info && info.confirmedCount === 0 && info.expenses > 0);
+
+    const classes = ['cal-day-cell'];
+    if (hasAttended) classes.push('cal-day-attended');
+    else if (hasUpcoming) classes.push('cal-day-scheduled');
+    else if (hasExpensesOnly) classes.push('cal-day-expense-only');
+    if (isToday) classes.push('cal-day-today');
+    if (isSelected) classes.push('cal-day-selected');
+
+    cellsHtml += `
+      <button type="button" class="${classes.join(' ')}" onclick="selectAdminCalendarDay('${ymd}')">
+        <div class="cal-day-top">
+          <span class="cal-day-num">${day}</span>
+          ${info && info.confirmedCount > 0 ? `<span class="cal-day-count">${info.confirmedCount}</span>` : ''}
+        </div>
+        <div class="cal-day-metrics">
+          ${info && info.revenue > 0 ? `<span class="cal-day-rev">+${formatCompactCop(info.revenue)}</span>` : ''}
+          ${info && info.expenses > 0 ? `<span class="cal-day-exp">-${formatCompactCop(info.expenses)}</span>` : ''}
+        </div>
+      </button>
+    `;
+  }
+
+  gridEl.innerHTML = cellsHtml;
+
+  // Panel de detalle del día seleccionado
+  if (detailEl) {
+    const selYmd = state.adminCalendarSelectedDay || todayYmd;
+    const dayInfo = byDay.get(selYmd) || {
+      revenue: 0,
+      expenses: 0,
+      confirmedCount: 0,
+      completedCount: 0,
+      citas: [],
+      gastos: [],
+      methods: { EFECTIVO: 0, QR: 0, TRANSFERENCIA: 0, ONLINE: 0 },
+    };
+    const dayNet = dayInfo.revenue - dayInfo.expenses;
+
+    const sortedCitas = [...dayInfo.citas].sort(
+      (a, b) => new Date(a.fecha_hora_inicio).getTime() - new Date(b.fecha_hora_inicio).getTime()
+    );
+
+    const citasHtml =
+      sortedCitas.length === 0
+        ? `<div class="empty-state" style="padding:0.75rem;">No hubo citas confirmadas en este día.</div>`
+        : sortedCitas
+            .map((c) => {
+              const { hhmm } = getBogotaHourAndYmd(c.fecha_hora_inicio);
+              const payInfo = classifyPaymentMethod(c.metodo_pago);
+              const srvDisplay = formatAdminCitaServiceDisplay(c);
+              const isComp = Boolean(c.completada);
+              const isRet = c.estado === 'REEMBOLSO_MANUAL_PENDIENTE' || c.estado === 'REEMBOLSADA';
+              const shownAmt = isRet
+                ? Math.max(0, Number(c.monto_total || 0) - Number(c.monto_reembolso_80 || 0))
+                : Number(c.monto_total || 0);
+              return `
+                <div class="cal-detail-item ${isComp ? 'ticket-completed-card' : ''}">
+                  <div class="admin-item-header">
+                    <div>
+                      <strong>⏰ ${escapeHtml(hhmm)} · ${escapeHtml(c.cliente_nombre)}</strong>
+                      <div style="font-size:0.8rem; color:var(--neutral-700);">${srvDisplay.icon} ${escapeHtml(srvDisplay.label)}</div>
+                    </div>
+                    <div style="text-align:right;">
+                      <div style="font-weight:800; color:#137333;">+${formatCOP(shownAmt)}</div>
+                      <span class="method-badge ${payInfo.cls}">${isRet ? 'Retención 20%' : payInfo.label}</span>
+                    </div>
+                  </div>
+                  <div class="admin-item-actions" style="margin-top:0.35rem;">
+                    <span class="status-badge ${isComp ? 'status-COMPLETADA' : `status-${escapeHtml(c.estado)}`}">${isComp ? '🏁 COMPLETADA' : escapeHtml(c.estado)}</span>
+                    ${
+                      c.estado === 'CONFIRMADA' && !isComp
+                        ? `<button type="button" class="btn btn-success btn-sm" onclick="handleAdminCompleteCita('${escapeHtml(c.id)}')">✅ Completar</button>`
+                        : ''
+                    }
+                  </div>
+                </div>
+              `;
+            })
+            .join('');
+
+    const gastosHtml =
+      dayInfo.gastos.length === 0
+        ? ''
+        : `
+          <div style="margin-top:0.85rem;">
+            <strong style="font-size:0.84rem; color:#b42318;">💸 Gastos registrados este día (${formatCOP(dayInfo.expenses)})</strong>
+            <div class="admin-list" style="margin-top:0.4rem;">
+              ${dayInfo.gastos
+                .map(
+                  (g) => `
+                  <div class="cal-detail-item cal-detail-expense">
+                    <div class="admin-item-header">
+                      <div>
+                        <strong>${escapeHtml(g.concepto)}</strong>
+                        <div style="font-size:0.76rem; color:var(--neutral-500);">${escapeHtml(g.categoria)} · ${escapeHtml(g.metodo_pago)}${g.nota ? ` · ${escapeHtml(g.nota)}` : ''}</div>
+                      </div>
+                      <div style="display:flex; align-items:center; gap:0.45rem;">
+                        <strong style="color:#b42318;">-${formatCOP(g.monto_cop)}</strong>
+                        <button type="button" class="btn btn-danger-outline btn-sm" onclick="handleDeleteAdminExpense('${escapeHtml(g.id)}')" title="Eliminar gasto">🗑️</button>
+                      </div>
+                    </div>
+                  </div>
+                `
+                )
+                .join('')}
+            </div>
+          </div>
+        `;
+
+    detailEl.innerHTML = `
+      <div class="cal-day-detail-header">
+        <div>
+          <h4 style="margin:0; font-size:0.98rem; color:var(--pink-700);">📆 ${escapeHtml(formatReadableBogotaDay(selYmd))}</h4>
+          <div style="font-size:0.8rem; color:var(--neutral-500); margin-top:0.15rem;">
+            Ingresos: <strong style="color:#137333;">${formatCOP(dayInfo.revenue)}</strong> ·
+            Gastos: <strong style="color:#b42318;">${formatCOP(dayInfo.expenses)}</strong> ·
+            Neto del día: <strong style="color:${dayNet >= 0 ? '#137333' : '#b42318'};">${formatCOP(dayNet)}</strong>
+          </div>
+        </div>
+        <div class="admin-item-actions" style="margin-top:0;">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="openTurnosForDate('${selYmd}')">🌅 Ver en Turnos</button>
+          <button type="button" class="btn btn-primary btn-sm" onclick="openManualBookingForDate('${selYmd}')">➕ Agendar</button>
+          <button type="button" class="btn btn-danger-outline btn-sm" onclick="openExpenseTabForDate('${selYmd}')">💸 + Gasto</button>
+        </div>
+      </div>
+      <div class="admin-list" style="margin-top:0.65rem;">${citasHtml}</div>
+      ${gastosHtml}
+    `;
+  }
+}
+
+// ============================================================================
+// 4E. CONTROL DE GASTOS DEL SALÓN (PANEL MAMÁ)
+// ============================================================================
+
+function initExpenseFormDefaults() {
+  const fechaEl = document.getElementById('gasFecha');
+  if (fechaEl && !fechaEl.value) {
+    fechaEl.value = getTodayBogotaYmd();
+  }
+}
+
+function selectExpenseCategory(cat) {
+  const hidden = document.getElementById('gasCategoria');
+  if (hidden) hidden.value = cat;
+  document.querySelectorAll('#gasCategoryPills .quick-tag-pill').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.cat === cat);
+  });
+}
+
+function selectExpensePaymentMethod(method) {
+  const hidden = document.getElementById('gasMetodoPago');
+  if (hidden) hidden.value = method;
+  document.querySelectorAll('#gasMetodoPills .pay-pill').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.method === method);
+  });
+}
+
+function clearExpenseMonthFilter() {
+  const el = document.getElementById('gasFilterMes');
+  if (el) el.value = '';
+  renderAdminExpenses();
+}
+
+function renderAdminExpenses() {
+  const container = document.getElementById('adminExpensesList');
+  const summaryEl = document.getElementById('adminExpensesSummary');
+  const badgeEl = document.getElementById('adminExpensesCountBadge');
+  if (!container) return;
+
+  const filterMes = document.getElementById('gasFilterMes')?.value || '';
+  const allExpenses = state.adminExpenses || [];
+  const todayYm = getTodayBogotaYmd().slice(0, 7);
+
+  if (badgeEl) {
+    const thisMonthCount = allExpenses.filter((g) => g.fecha_ymd?.startsWith(todayYm)).length;
+    badgeEl.textContent = thisMonthCount > 0 ? `(${thisMonthCount})` : '';
+  }
+
+  const filtrados = allExpenses
+    .filter((g) => (!filterMes ? true : String(g.fecha_ymd || '').startsWith(filterMes)))
+    .filter((g) => matchesExpenseSearch(g));
+
+  const totalMostrado = filtrados.reduce((acc, g) => acc + Number(g.monto_cop || 0), 0);
+  const totalMesActual = allExpenses
+    .filter((g) => String(g.fecha_ymd || '').startsWith(todayYm))
+    .reduce((acc, g) => acc + Number(g.monto_cop || 0), 0);
+  const totalEfectivoGastos = filtrados
+    .filter((g) => g.metodo_pago === 'EFECTIVO')
+    .reduce((acc, g) => acc + Number(g.monto_cop || 0), 0);
+  const totalDigitalGastos = totalMostrado - totalEfectivoGastos;
+
+  if (summaryEl) {
+    summaryEl.innerHTML = `
+      <div class="cal-stat-box cal-stat-expense">
+        <div class="cal-stat-label">💸 ${filterMes ? `Gastos (${escapeHtml(filterMes)})` : 'Total Gastos Mostrados'}</div>
+        <div class="cal-stat-val">${formatCOP(totalMostrado)}</div>
+        <div class="cal-stat-sub">${filtrados.length} registro(s)</div>
+      </div>
+      <div class="cal-stat-box">
+        <div class="cal-stat-label">🗓️ Gastos Este Mes (${escapeHtml(todayYm)})</div>
+        <div class="cal-stat-val">${formatCOP(totalMesActual)}</div>
+        <div class="cal-stat-sub">Salidas acumuladas del mes</div>
+      </div>
+      <div class="cal-stat-box">
+        <div class="cal-stat-label">💵 Pagados en Efectivo</div>
+        <div class="cal-stat-val">${formatCOP(totalEfectivoGastos)}</div>
+        <div class="cal-stat-sub">Salida de caja física</div>
+      </div>
+      <div class="cal-stat-box">
+        <div class="cal-stat-label">📲 QR / Transf. / Tarjeta</div>
+        <div class="cal-stat-val">${formatCOP(totalDigitalGastos)}</div>
+        <div class="cal-stat-sub">Salidas digitales</div>
+      </div>
+    `;
+  }
+
+  if (filtrados.length === 0) {
+    container.innerHTML = `<div class="empty-state">No hay gastos registrados para este filtro.</div>`;
+    return;
+  }
+
+  container.innerHTML = filtrados
+    .map((g) => {
+      const payInfo = classifyPaymentMethod(g.metodo_pago === 'TARJETA' ? 'BOLD' : g.metodo_pago);
+      return `
+        <div class="admin-item expense-item-card">
+          <div class="admin-item-header">
+            <div>
+              <strong>${escapeHtml(g.concepto)}</strong>
+              <span style="font-size:0.76rem; color:var(--neutral-500);"> · <code>${escapeHtml(g.id)}</code></span>
+            </div>
+            <div style="display:flex; align-items:center; gap:0.4rem;">
+              <span class="method-badge ${payInfo.cls}">${escapeHtml(g.metodo_pago)}</span>
+              <strong style="color:#b42318; font-size:0.95rem;">-${formatCOP(g.monto_cop)}</strong>
+            </div>
+          </div>
+          <div style="font-size:0.82rem; color:var(--neutral-700); margin-top:0.2rem;">
+            🏷️ <strong>${escapeHtml(g.categoria)}</strong> · 🗓️ ${escapeHtml(g.fecha_ymd)}
+            ${g.nota ? ` · 📝 ${escapeHtml(g.nota)}` : ''}
+          </div>
+          <div class="admin-item-actions" style="margin-top:0.4rem;">
+            <button type="button" class="btn btn-danger-outline btn-sm" onclick="handleDeleteAdminExpense('${escapeHtml(g.id)}')">🗑️ Eliminar Gasto</button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+async function handleAdminExpenseSubmit(event) {
+  event.preventDefault();
+  if (!state.adminToken) return;
+  const btn = document.getElementById('btnSaveExpense');
+  const categoria = document.getElementById('gasCategoria')?.value || 'Insumos / Productos';
+  const concepto = (document.getElementById('gasConcepto')?.value || '').trim();
+  const monto_cop = Number(document.getElementById('gasMonto')?.value || 0);
+  const fecha_ymd = document.getElementById('gasFecha')?.value || getTodayBogotaYmd();
+  const metodo_pago = document.getElementById('gasMetodoPago')?.value || 'EFECTIVO';
+  const nota = (document.getElementById('gasNota')?.value || '').trim();
+
+  if (!concepto || !Number.isFinite(monto_cop) || monto_cop < 100) {
+    alert('Completa el concepto y un valor válido del gasto.');
+    return;
+  }
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ Guardando gasto...';
+  }
+
+  try {
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/admin/gastos`,
+      {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ categoria, concepto, monto_cop, fecha_ymd, metodo_pago, nota }),
+      },
+      10000
+    );
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'No se pudo guardar el gasto.');
+    }
+
+    document.getElementById('adminExpenseForm')?.reset();
+    document.getElementById('gasFecha').value = fecha_ymd;
+    selectExpenseCategory(categoria);
+    selectExpensePaymentMethod(metodo_pago);
+    alert(`✅ ${data.mensaje || 'Gasto registrado correctamente en tu Control de Caja.'}`);
+    await loadAdminData();
+  } catch (err) {
+    alert(`Error: ${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '💸 Guardar Gasto en Control de Caja';
+    }
+  }
+}
+
+async function handleDeleteAdminExpense(expenseId) {
+  if (!confirm(`¿Eliminar el gasto ${expenseId}? Se recalculará tu Caja Neta automáticamente.`)) {
+    return;
+  }
+  try {
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/admin/gastos/${encodeURIComponent(expenseId)}`,
+      {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders(),
+      },
+      9000
+    );
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'No se pudo eliminar el gasto.');
+    }
+    await loadAdminData();
+  } catch (err) {
+    alert(`Error: ${err.message}`);
+  }
+}
+
 function switchAdminSection(section) {
+  state.adminActiveSection = section || 'inicio';
   document.querySelectorAll('.admin-subtab').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.section === section);
+    btn.classList.toggle('active', btn.dataset.section === state.adminActiveSection);
   });
 
   const map = {
+    calendario: document.getElementById('adminSecCalendario'),
+    gastos: document.getElementById('adminSecGastos'),
     escaner: document.getElementById('adminSecEscaner'),
     notion: document.getElementById('adminSecNotion'),
     efectivo: document.getElementById('adminSecEfectivo'),
@@ -2456,19 +3291,40 @@ function switchAdminSection(section) {
   };
   const bottomGrid = document.getElementById('adminSecBottomGrid');
 
-  if (section === 'all') {
+  if (state.adminActiveSection === 'all') {
     Object.values(map).forEach((el) => el && el.classList.remove('hidden'));
     if (bottomGrid) bottomGrid.classList.remove('hidden');
     return;
   }
 
+  // Vista Resumen (por defecto): súper limpia y organizada -> Calendario + Turnos + alertas pendientes SOLO si existen
+  if (state.adminActiveSection === 'inicio') {
+    const hasPendingCash = state.adminCitas.some(
+      (c) => c.estado === 'PENDIENTE_APROBACION' || Boolean(c.es_solicitud_efectivo)
+    );
+    const hasPendingQuotes = state.adminQuotes.some((q) => q.estado === 'PENDIENTE');
+    const visibleInHome = new Set(['calendario', 'turnos']);
+    if (hasPendingCash) visibleInHome.add('efectivo');
+    if (hasPendingQuotes) visibleInHome.add('cotizaciones');
+
+    Object.entries(map).forEach(([key, el]) => {
+      if (!el) return;
+      el.classList.toggle('hidden', !visibleInHome.has(key));
+    });
+    if (bottomGrid) bottomGrid.classList.add('hidden');
+    return;
+  }
+
   Object.entries(map).forEach(([key, el]) => {
     if (!el) return;
-    el.classList.toggle('hidden', key !== section);
+    el.classList.toggle('hidden', key !== state.adminActiveSection);
   });
 
   if (bottomGrid) {
-    bottomGrid.classList.toggle('hidden', section !== 'tickets' && section !== 'servicios');
+    bottomGrid.classList.toggle(
+      'hidden',
+      state.adminActiveSection !== 'tickets' && state.adminActiveSection !== 'servicios'
+    );
   }
 }
 
@@ -2492,12 +3348,22 @@ function renderAdminKpis() {
     (acc, c) => acc + (Number(c.monto_total || 0) - Number(c.monto_reembolso_80 || 0)),
     0
   );
+  const totalGastos = (state.adminExpenses || []).reduce(
+    (acc, g) => acc + Number(g.monto_cop || 0),
+    0
+  );
+  const cajaNeta = ingresosConfirmados + retenciones20Ganadas - totalGastos;
 
   document.getElementById('adminKpiGrid').innerHTML = `
     <div class="kpi-card">
-      <div class="kpi-label">Citas Confirmadas</div>
-      <div class="kpi-value">${confirmadas.length}</div>
-      <div style="font-size:0.78rem; color:#16794b;">Total caja: ${formatCOP(ingresosConfirmados)} · 🏁 ${completadasCount} completada(s)</div>
+      <div class="kpi-label">Ingresos Confirmados</div>
+      <div class="kpi-value" style="color:#16794b;">${formatCOP(ingresosConfirmados)}</div>
+      <div style="font-size:0.78rem; color:#16794b;">${confirmadas.length} cita(s) · 🏁 ${completadasCount} completada(s)</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Caja Neta (Ganancia Real)</div>
+      <div class="kpi-value" style="color:${cajaNeta >= 0 ? '#137333' : '#b42318'};">${formatCOP(cajaNeta)}</div>
+      <div style="font-size:0.78rem; color:#b42318;">💸 Gastos totales: -${formatCOP(totalGastos)}</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Efectivo por Aprobar</div>
@@ -2505,14 +3371,11 @@ function renderAdminKpis() {
       <div style="font-size:0.78rem; color:#92400e;">Esperando decisión de Mamá</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">Reembolsos 80% Pendientes</div>
-      <div class="kpi-value" style="color:#b42318;">${pendientesReembolso.length}</div>
-      <div style="font-size:0.78rem; color:#b42318;">Por transferir (80%): ${formatCOP(totalPorDevolver80)}</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Retención 20% por Cancelaciones</div>
+      <div class="kpi-label">Reembolsos 80% / Retención 20%</div>
       <div class="kpi-value">${formatCOP(retenciones20Ganadas)}</div>
-      <div style="font-size:0.78rem; color:#687082;">Servicios activos: ${state.adminServicios.filter((s) => s.activo === 1).length}</div>
+      <div style="font-size:0.78rem; color:${pendientesReembolso.length > 0 ? '#b42318' : '#687082'};">
+        ${pendientesReembolso.length > 0 ? `⚠️ ${pendientesReembolso.length} pendiente(s): ${formatCOP(totalPorDevolver80)}` : 'Sin reembolsos pendientes'}
+      </div>
     </div>
   `;
 }
@@ -2536,15 +3399,47 @@ function getBogotaHourAndYmd(isoString) {
 
 function extractMaintenanceNoteFromCita(cita) {
   const tx = String(cita?.wompi_transaction_id || '').trim();
-  const match = tx.match(/(?:^|·\s*)Mant:\s*([^·]+)/i);
+  const match = tx.match(/(?:^|·\s*)(?:Pers|Mant):\s*([^·]+)/i);
   return match ? match[1].trim() : '';
 }
 
-function matchesAdminStatusFilter(cita, filtroEstado, hideCompletedInAll) {
+function formatAdminCitaServiceDisplay(cita) {
+  const tx = String(cita?.wompi_transaction_id || '').trim();
+  const customMatch = tx.match(/(?:^|·\s*)Pers:\s*([^·]+)/i);
+  if (customMatch && customMatch[1].trim()) {
+    const detail = customMatch[1].trim();
+    return {
+      icon: '✨',
+      label: detail,
+      detail,
+      kind: 'custom',
+    };
+  }
+  const mantMatch = tx.match(/(?:^|·\s*)Mant:\s*([^·]+)/i);
+  if (mantMatch && mantMatch[1].trim()) {
+    const detail = mantMatch[1].trim();
+    return {
+      icon: '🛠️',
+      label: `${cita?.servicio_nombre || 'Mantenimiento'} (${detail})`,
+      detail,
+      kind: 'maintenance',
+    };
+  }
+  return {
+    icon: '💇‍♀️',
+    label: cita?.servicio_nombre || 'Servicio',
+    detail: '',
+    kind: 'standard',
+  };
+}
+
+function matchesAdminStatusFilter(cita, filtroEstado, hideInactiveInAll) {
   const isComp = Boolean(cita.completada);
+  const isCancelledOrDead =
+    cita.estado === 'CANCELADA' || cita.estado === 'RECHAZADA' || cita.estado === 'REEMBOLSADA';
   if (filtroEstado === 'COMPLETADA') return isComp;
   if (filtroEstado === 'CONFIRMADA') return cita.estado === 'CONFIRMADA' && !isComp;
-  if (filtroEstado === 'TODOS') return hideCompletedInAll ? !isComp : true;
+  if (filtroEstado === 'TODOS') return hideInactiveInAll ? !isComp && !isCancelledOrDead : true;
   return cita.estado === filtroEstado;
 }
 
@@ -2556,6 +3451,14 @@ function renderAdminTurnosPorJornada() {
   const filtroMetodo = document.getElementById('adminFilterMetodo')?.value || 'TODOS';
   const filtroFecha = document.getElementById('adminFilterFecha')?.value || '';
 
+  const activeTurnosTotal = state.adminCitas.filter((c) =>
+    matchesAdminStatusFilter(c, 'TODOS', true)
+  ).length;
+  const activeBadge = document.getElementById('adminActiveTurnosBadge');
+  if (activeBadge) {
+    activeBadge.textContent = activeTurnosTotal > 0 ? `(${activeTurnosTotal})` : '';
+  }
+
   const filtradas = state.adminCitas
     .filter((c) => matchesAdminStatusFilter(c, filtroEstado, true))
     .filter((c) =>
@@ -2566,6 +3469,7 @@ function renderAdminTurnosPorJornada() {
       const { ymd } = getBogotaHourAndYmd(c.fecha_hora_inicio);
       return ymd === filtroFecha;
     })
+    .filter((c) => matchesCitaSearch(c))
     .sort((a, b) => new Date(a.fecha_hora_inicio).getTime() - new Date(b.fecha_hora_inicio).getTime());
 
   const turnos = {
@@ -2595,10 +3499,7 @@ function renderAdminTurnosPorJornada() {
               .map((c) => {
                 const reembolso80 = c.monto_reembolso_80 || Math.round(c.monto_total * 0.8);
                 const payInfo = classifyPaymentMethod(c.metodo_pago);
-                const mantDetalle = extractMaintenanceNoteFromCita(c);
-                const srvLabel = mantDetalle
-                  ? `${c.servicio_nombre || 'Mantenimiento'} (${mantDetalle})`
-                  : c.servicio_nombre || 'Servicio';
+                const srvDisplay = formatAdminCitaServiceDisplay(c);
                 const waPhone = String(c.cliente_telefono || '').replace(/\D/g, '');
                 const waUrl =
                   waPhone && waPhone !== '0000000000'
@@ -2614,7 +3515,7 @@ function renderAdminTurnosPorJornada() {
                       <span class="ticket-time-pill">🗓️ ${escapeHtml(c._ymd)} · ⏰ ${escapeHtml(c._hhmm)}</span>
                       <span class="status-badge ${badgeCls}">${escapeHtml(badgeText)}</span>
                     </div>
-                    <div style="font-weight:700; margin-top:0.25rem;">${mantDetalle ? '🛠️' : '💇‍♀️'} ${escapeHtml(srvLabel)}</div>
+                    <div style="font-weight:700; margin-top:0.25rem;">${srvDisplay.icon} ${escapeHtml(srvDisplay.label)}</div>
                     <div>👤 ${escapeHtml(c.cliente_nombre)} ${
                       waUrl !== '#'
                         ? `· <a href="${escapeHtml(waUrl)}" target="_blank" rel="noopener" style="color:#157347; font-weight:700; text-decoration:none;">📲 ${escapeHtml(c.cliente_telefono)}</a>`
@@ -2660,7 +3561,8 @@ function renderAdminCitas() {
     .filter((c) => matchesAdminStatusFilter(c, filtro, false))
     .filter((c) =>
       filtroMetodo === 'TODOS' ? true : classifyPaymentMethod(c.metodo_pago).group === filtroMetodo
-    );
+    )
+    .filter((c) => matchesCitaSearch(c));
 
   if (lista.length === 0) {
     container.innerHTML = `<div class="empty-state">No hay citas registradas para este filtro.</div>`;
@@ -2672,10 +3574,7 @@ function renderAdminCitas() {
       const reembolso80 = c.monto_reembolso_80 || Math.round(c.monto_total * 0.8);
       const retencion20 = c.monto_total - reembolso80;
       const payInfo = classifyPaymentMethod(c.metodo_pago);
-      const mantDetalle = extractMaintenanceNoteFromCita(c);
-      const srvLabel = mantDetalle
-        ? `${c.servicio_nombre || 'Mantenimiento'} (${mantDetalle})`
-        : c.servicio_nombre || 'Servicio';
+      const srvDisplay = formatAdminCitaServiceDisplay(c);
       const isComp = Boolean(c.completada);
       const isPendingCash = c.estado === 'PENDIENTE_APROBACION' || Boolean(c.es_solicitud_efectivo);
       const canComplete = c.estado === 'CONFIRMADA' && !isComp;
@@ -2700,7 +3599,7 @@ function renderAdminCitas() {
               <span class="status-badge ${badgeCls}">${escapeHtml(badgeLabel)}</span>
             </div>
           </div>
-          <div>${mantDetalle ? '🛠️' : '💇‍♀️'} <strong>${escapeHtml(srvLabel)}</strong> · 🗓️ ${escapeHtml(formatDateTimeLocal(c.fecha_hora_inicio))}</div>
+          <div>${srvDisplay.icon} <strong>${escapeHtml(srvDisplay.label)}</strong> · 🗓️ ${escapeHtml(formatDateTimeLocal(c.fecha_hora_inicio))}</div>
           <div>💳 Total (100%): <strong>${formatCOP(c.monto_total)}</strong> | Retención (20%): <strong>${formatCOP(retencion20)}</strong> | Reembolso (80%): <strong style="color:#185170;">${formatCOP(reembolso80)}</strong></div>
           <div style="font-size:0.76rem; color:#687082;">Ref: <code>${escapeHtml(c.wompi_reference || 'N/A')}</code> · Nota/Tx: <code>${escapeHtml(c.wompi_transaction_id || 'Pendiente')}</code></div>
           <div class="admin-item-actions">

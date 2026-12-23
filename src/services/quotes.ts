@@ -84,6 +84,73 @@ export async function ensureMaintenanceService(db: D1Database): Promise<Servicio
   return refetched;
 }
 
+/**
+ * Garantiza que exista el servicio interno "Servicio Personalizado" en la tabla `servicios`
+ * (activo = 0 para no exponer un checkout público en $0, pero disponible en el Panel Mamá
+ * para que ella escriba exactamente qué realizará y el valor acordado).
+ */
+export async function ensureCustomService(db: D1Database): Promise<ServicioRow> {
+  const existing = await db
+    .prepare(
+      `SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop, activo
+       FROM servicios
+       WHERE LOWER(nombre) IN ('servicio personalizado', 'personalizado')
+          OR LOWER(categoria) = 'personalizado'
+       ORDER BY id ASC
+       LIMIT 1`
+    )
+    .first<ServicioRow>();
+
+  if (existing) {
+    return existing;
+  }
+
+  const categoria = 'Personalizado';
+  const nombre = 'Servicio Personalizado';
+  const descripcion =
+    'Trabajo o combinación personalizada registrada por la especialista con descripción y valor acordado.';
+  const duracionMinutos = 60;
+  const precioCop = 0;
+  const activo = 0;
+
+  const insertRes = await db
+    .prepare(
+      `INSERT INTO servicios (categoria, nombre, descripcion, duracion_minutos, precio_cop, activo)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)`
+    )
+    .bind(categoria, nombre, descripcion, duracionMinutos, precioCop, activo)
+    .run();
+
+  const insertedId = Number(insertRes.meta?.last_row_id || 0);
+  if (insertedId > 0) {
+    return {
+      id: insertedId,
+      categoria,
+      nombre,
+      descripcion,
+      duracion_minutos: duracionMinutos,
+      precio_cop: precioCop,
+      activo,
+    };
+  }
+
+  const refetched = await db
+    .prepare(
+      `SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop, activo
+       FROM servicios
+       WHERE LOWER(nombre) IN ('servicio personalizado', 'personalizado')
+          OR LOWER(categoria) = 'personalizado'
+       ORDER BY id ASC
+       LIMIT 1`
+    )
+    .first<ServicioRow>();
+
+  if (!refetched) {
+    throw new Error('No se pudo inicializar el Servicio Personalizado en la base de datos.');
+  }
+  return refetched;
+}
+
 export interface QuoteRecord {
   code: string;
   origen: 'WhatsApp Bot' | 'Página Web';

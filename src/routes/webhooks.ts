@@ -29,6 +29,7 @@ import {
   sendAdminFallbackReply,
 } from '../services/cash-requests';
 import {
+  archiveCitaFromNotion,
   syncCitaToNotion,
   syncNotionBidirectional,
   verifyNotionWebhookSignature,
@@ -190,26 +191,18 @@ webhookRoutes.post('/wompi', async (c) => {
 
   if (['DECLINED', 'VOIDED', 'ERROR'].includes(tx.status)) {
     await c.env.DB.prepare(
-      `UPDATE citas
-       SET estado = 'CANCELADA',
-           wompi_transaction_id = ?1,
-           metodo_pago = ?2
-       WHERE id = ?3 AND estado = 'PENDIENTE_PAGO'`
+      `DELETE FROM citas WHERE id = ?1 AND estado = 'PENDIENTE_PAGO'`
     )
-      .bind(tx.id, tx.payment_method_type || 'WOMPI', cita.id)
+      .bind(cita.id)
       .run();
 
-    await syncCitaToNotion(c.env, {
-      ...cita,
-      estado: 'CANCELADA',
-      wompi_transaction_id: tx.id,
-      metodo_pago: tx.payment_method_type || 'WOMPI',
-    }).catch(() => {});
+    await archiveCitaFromNotion(c.env, cita.id).catch(() => {});
 
     return c.json({
       ok: true,
       cita_id: cita.id,
       estado: 'CANCELADA',
+      eliminada_de_agenda: true,
       transaction_status: tx.status,
     });
   }
@@ -368,26 +361,18 @@ webhookRoutes.post('/bold', async (c) => {
 
   if (payload.type === 'SALE_REJECTED' || payload.type === 'VOID_APPROVED') {
     await c.env.DB.prepare(
-      `UPDATE citas
-       SET estado = 'CANCELADA',
-           wompi_transaction_id = ?1,
-           metodo_pago = 'BOLD'
-       WHERE id = ?2 AND estado = 'PENDIENTE_PAGO'`
+      `DELETE FROM citas WHERE id = ?1 AND estado = 'PENDIENTE_PAGO'`
     )
-      .bind(txId, cita.id)
+      .bind(cita.id)
       .run();
 
-    await syncCitaToNotion(c.env, {
-      ...cita,
-      estado: 'CANCELADA',
-      wompi_transaction_id: txId,
-      metodo_pago: 'BOLD',
-    }).catch(() => {});
+    await archiveCitaFromNotion(c.env, cita.id).catch(() => {});
 
     return c.json({
       ok: true,
       cita_id: cita.id,
       estado: 'CANCELADA',
+      eliminada_de_agenda: true,
       event_type: payload.type,
     });
   }

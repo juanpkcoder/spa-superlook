@@ -6,6 +6,7 @@ import {
   Env,
   formatCOP,
   isCompletedCita,
+  isCustomService,
   isMaintenanceService,
   isPendingCashApprovalCita,
   MODALIDAD_ATENCION_RESERVA,
@@ -27,6 +28,7 @@ import {
 } from '../services/gemini-bot';
 import {
   createQuoteAndNotifyAdmin,
+  ensureCustomService,
   ensureMaintenanceService,
   listQuotes,
   resolveQuoteAndNotifyClient,
@@ -39,6 +41,7 @@ import {
   formatBogotaDateTimeReadable,
   getTodayBogotaYmd,
   isWithinScheduleHours,
+  purgeCancelledCitas,
   readScheduleConfig,
   saveScheduleConfig,
 } from '../services/availability';
@@ -60,6 +63,7 @@ import {
   syncNotionBidirectional,
 } from '../services/notion';
 import { parseHandwrittenAgendaPhoto } from '../services/agenda-ocr';
+import { createExpense, deleteExpense, listExpenses } from '../services/expenses';
 import {
   buildAdminSessionCookieHeader,
   buildClearAdminSessionCookieHeader,
@@ -1020,20 +1024,16 @@ apiRoutes.get('/citas/:id', async (c) => {
     const createdMs = new Date(cita.created_at).getTime();
     const expiredMs = UNPAID_AUTO_CANCEL_HOURS * 60 * 60 * 1000;
     if (Number.isFinite(createdMs) && Date.now() - createdMs >= expiredMs) {
-      const nextTx = cita.wompi_transaction_id
-        ? `${cita.wompi_transaction_id} · ${UNPAID_EXPIRED_TX_MARKER}`
-        : UNPAID_EXPIRED_TX_MARKER;
       await c.env.DB.prepare(
-        `UPDATE citas
-         SET estado = 'CANCELADA',
-             wompi_transaction_id = ?1
-         WHERE id = ?2 AND estado = 'PENDIENTE_PAGO'`
+        `DELETE FROM citas WHERE id = ?1 AND estado = 'PENDIENTE_PAGO'`
       )
-        .bind(nextTx, cita.id)
+        .bind(cita.id)
         .run();
       cita.estado = 'CANCELADA';
-      cita.wompi_transaction_id = nextTx;
-      runWaitUntilOrAwait(c, syncCitaToNotion(c.env, { ...cita }), 1000).catch(() => {});
+      cita.wompi_transaction_id = cita.wompi_transaction_id
+        ? `${cita.wompi_transaction_id} · ${UNPAID_EXPIRED_TX_MARKER}`
+        : UNPAID_EXPIRED_TX_MARKER;
+      runWaitUntilOrAwait(c, archiveCitaFromNotion(c.env, cita.id), 1200).catch(() => {});
     }
   }
 
@@ -1059,9 +1059,9 @@ apiRoutes.get('/citas/:id', async (c) => {
  * POST /api/citas/:id/cancelar
  * Protegido: Solo puede cancelar la administradora (Bearer token) o la clienta dueña
  * de la cita con su token HMAC (?token=HMAC, header X-Cita-Token o body.token).
- * Cambia el estado de la cita a REEMBOLSO_MANUAL_PENDIENTE (si estaba CONFIRMADA) o
- * CANCELADA (si estaba PENDIENTE_PAGO) y envía notificación por WhatsApp a ADMIN_PHONE
- * y a la clienta con el monto exacto a devolver (80%) y retención (20%).
+ * - Si estaba pagada (CONFIRMADA online/manual pagada): pasa a REEMBOLSO_MANUAL_PENDIENTE
+ *   para control del reembolso 80% / retención 20% y se limpia de Notion Calendar.
+ * - Si NO requiere reembolso: se elimina automáticamente de la BD y de Notion para limpiar la agenda del día.
  */
 apiRoutes.post('/citas/:id/cancelar', async (c) => {
   const citaId = c.req.param('id');
@@ -1125,16 +1125,19 @@ apiRoutes.post('/citas/:id/cancelar', async (c) => {
   const requiereReembolso = cita.estado === 'CONFIRMADA' && !isCashUnpaidAtSalon;
   const nuevoEstado = requiereReembolso ? 'REEMBOLSO_MANUAL_PENDIENTE' : 'CANCELADA';
 
-  await c.env.DB.prepare(
-    `UPDATE citas
-     SET estado = ?1,
-         monto_reembolso_80 = ?2
-     WHERE id = ?3`
-  )
-    .bind(nuevoEstado, montoReembolso80, citaId)
-    .run();
-
-  const updatedCita: CitaConServicioRow = { ...cita, estado: nuevoEstado };
+  if (requiereReembolso) {
+    await c.env.DB.prepare(
+      `UPDATE citas
+       SET estado = 'REEMBOLSO_MANUAL_PENDIENTE',
+           monto_reembolso_80 = ?1
+       WHERE id = ?2`
+    )
+      .bind(montoReembolso80, citaId)
+      .run();
+  } else {
+    // Eliminar automáticamente citas canceladas sin reembolso para mantener la agenda del día limpia
+    await c.env.DB.prepare('DELETE FROM citas WHERE id = ?1').bind(citaId).run();
+  }
 
   const adminMessage = requiereReembolso
     ? `⚠️ *[${NOMBRE_OFICIAL_NEGOCIO} - Cancelación de Cita / Reembolso 80% Pendiente]*\n` +
@@ -1147,12 +1150,12 @@ apiRoutes.post('/citas/:id/cancelar', async (c) => {
       `• Valor del servicio (100%): ${formatCOP(cita.monto_total)}\n` +
       `• Retención administrativa (20%): ${formatCOP(montoRetencion20)}\n` +
       `• *MONTO EXACTO A REEMBOLSAR (80%): ${formatCOP(montoReembolso80)}*`
-    : `ℹ️ *[${NOMBRE_OFICIAL_NEGOCIO} - Reserva Cancelada (Sin reembolso pendiente)]*\n` +
+    : `ℹ️ *[${NOMBRE_OFICIAL_NEGOCIO} - Reserva Cancelada y Eliminada de Agenda]*\n` +
       `• Cancelada por: ${origenCancelacion}\n` +
       `• Clienta: ${cita.cliente_nombre} (${cita.cliente_telefono})\n` +
       `• Servicio: ${servicioNombre}\n` +
       `• Fecha cita: ${fechaLegible}\n` +
-      `• El bloque horario quedó libre automáticamente en agenda y Notion.`;
+      `• El bloque horario quedó libre y limpio automáticamente en agenda y Notion.`;
 
   const clientMessage = requiereReembolso
     ? `Hola *${cita.cliente_nombre}*, tu cita de *${servicioNombre}* (${fechaLegible}) en *${NOMBRE_OFICIAL_NEGOCIO}* ha sido cancelada.\n\n` +
@@ -1164,13 +1167,15 @@ apiRoutes.post('/citas/:id/cancelar', async (c) => {
     cita.cliente_telefono && cita.cliente_telefono !== '0000000000'
       ? sendWhatsAppText(c.env, cita.cliente_telefono, clientMessage)
       : Promise.resolve(),
-    syncCitaToNotion(c.env, updatedCita),
+    // Siempre archivar/limpiar de Notion Calendar cuando se cancela para que no ocupe el día
+    archiveCitaFromNotion(c.env, cita.id),
   ]);
 
   return c.json({
     ok: true,
     cita_id: cita.id,
     nuevo_estado: nuevoEstado,
+    eliminada_de_agenda: !requiereReembolso,
     requiere_reembolso: requiereReembolso,
     cancelada_por: origenCancelacion,
     monto_total: cita.monto_total,
@@ -1187,7 +1192,8 @@ apiRoutes.post('/citas/:id/cancelar', async (c) => {
 
 /**
  * GET /api/citas
- * PROTEGIDO (Solo Admin): Lista todas las citas registradas en el negocio.
+ * PROTEGIDO (Solo Admin): Lista todas las citas registradas en el negocio,
+ * eliminando automáticamente citas canceladas/rechazadas y pendientes vencidas (>6h).
  */
 apiRoutes.get('/citas', async (c) => {
   const isAdmin = await isValidAdminRequest(c);
@@ -1198,15 +1204,26 @@ apiRoutes.get('/citas', async (c) => {
     );
   }
 
-  // Cancelar automáticamente pendientes de pago que superen 6 horas sin pagar (máx. cada 60s)
-  const unpaidCleanup = await cancelExpiredUnpaidCitas(c.env.DB, { minIntervalMs: 60_000 }).catch(
-    () => ({ cancelledCount: 0, cancelledIds: [] as string[] })
+  // Limpiar automáticamente pendientes >6h y citas CANCELADA/RECHAZADA (máx. cada 60s)
+  const [unpaidCleanup, cancelledPurge] = await Promise.all([
+    cancelExpiredUnpaidCitas(c.env.DB, { minIntervalMs: 60_000 }).catch(() => ({
+      cancelledCount: 0,
+      cancelledIds: [] as string[],
+    })),
+    purgeCancelledCitas(c.env.DB, { minIntervalMs: 60_000 }).catch(() => ({
+      deletedCount: 0,
+      deletedIds: [] as string[],
+    })),
+  ]);
+
+  const cleanedIds = Array.from(
+    new Set([...unpaidCleanup.cancelledIds, ...cancelledPurge.deletedIds])
   );
-  if (unpaidCleanup.cancelledIds.length > 0) {
+  if (cleanedIds.length > 0) {
     runWaitUntilOrAwait(
       c,
       Promise.allSettled(
-        unpaidCleanup.cancelledIds.slice(0, 15).map((id) => syncCitaToNotion(c.env, id))
+        cleanedIds.slice(0, 20).map((id) => archiveCitaFromNotion(c.env, id))
       ),
       1500
     ).catch(() => {});
@@ -1262,6 +1279,7 @@ apiRoutes.post('/admin/citas', async (c) => {
     metodo_pago?: string;
     estado?: string;
     monto_total?: number;
+    duracion_minutos?: number;
     referencia_pago?: string;
     detalle_servicio?: string;
     cotizacion_code?: string;
@@ -1277,10 +1295,10 @@ apiRoutes.post('/admin/citas', async (c) => {
   const clienteNombre = (body.cliente_nombre || '').trim();
   const clienteTelefono = (body.cliente_telefono || '').replace(/\D/g, '') || '0000000000';
   const rawServicioId = body.servicio_id;
-  const isMaintenanceToken =
-    typeof rawServicioId === 'string' &&
-    rawServicioId.trim().toUpperCase() === 'MANTENIMIENTO';
-  const servicioId = isMaintenanceToken ? -1 : Number(rawServicioId);
+  const rawServicioToken = typeof rawServicioId === 'string' ? rawServicioId.trim().toUpperCase() : '';
+  const isMaintenanceToken = rawServicioToken === 'MANTENIMIENTO';
+  const isCustomToken = rawServicioToken === 'PERSONALIZADO';
+  const servicioId = isMaintenanceToken || isCustomToken ? -1 : Number(rawServicioId);
   const fechaHoraInicioRaw = (body.fecha_hora_inicio || '').trim();
   const metodoPagoRaw = (body.metodo_pago || 'EFECTIVO').trim().toUpperCase();
   const metodosPermitidos = ['EFECTIVO', 'QR', 'TRANSFERENCIA', 'BOLD', 'WOMPI'];
@@ -1289,7 +1307,11 @@ apiRoutes.post('/admin/citas', async (c) => {
   const detalleServicio = (body.detalle_servicio || '').trim();
   const cotizacionCode = (body.cotizacion_code || '').trim().toUpperCase();
 
-  if (!clienteNombre || (!isMaintenanceToken && !servicioId) || !fechaHoraInicioRaw) {
+  if (
+    !clienteNombre ||
+    (!isMaintenanceToken && !isCustomToken && !servicioId) ||
+    !fechaHoraInicioRaw
+  ) {
     return c.json(
       {
         ok: false,
@@ -1299,13 +1321,15 @@ apiRoutes.post('/admin/citas', async (c) => {
     );
   }
 
-  const servicio = isMaintenanceToken
-    ? await ensureMaintenanceService(c.env.DB)
-    : await c.env.DB.prepare(
-        'SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop, activo FROM servicios WHERE id = ?1'
-      )
-        .bind(servicioId)
-        .first<ServicioRow>();
+  const servicio = isCustomToken
+    ? await ensureCustomService(c.env.DB)
+    : isMaintenanceToken
+      ? await ensureMaintenanceService(c.env.DB)
+      : await c.env.DB.prepare(
+          'SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop, activo FROM servicios WHERE id = ?1'
+        )
+          .bind(servicioId)
+          .first<ServicioRow>();
 
   if (!servicio) {
     return c.json({ ok: false, error: 'Servicio no encontrado.' }, 404);
@@ -1316,19 +1340,39 @@ apiRoutes.post('/admin/citas', async (c) => {
     return c.json({ ok: false, error: 'Fecha y hora inválidas.' }, 400);
   }
 
+  const customDurRaw = Number(body.duracion_minutos);
+  const duracionFinalMin =
+    Number.isFinite(customDurRaw) && customDurRaw >= 15 && customDurRaw <= 360
+      ? Math.round(customDurRaw)
+      : servicio.duracion_minutos;
+
   const fechaHoraInicio = startDate.toISOString();
   const fechaHoraFin = new Date(
-    startDate.getTime() + servicio.duracion_minutos * 60 * 1000
+    startDate.getTime() + duracionFinalMin * 60 * 1000
   ).toISOString();
 
   const montoCustom = Number(body.monto_total);
-  const isMaintSrv = isMaintenanceService(servicio) || servicio.precio_cop <= 0;
-  if (isMaintSrv && (!Number.isFinite(montoCustom) || montoCustom < 1000)) {
+  const isCustomSrv = isCustomToken || isCustomService(servicio);
+  const isMaintSrv = isMaintenanceToken || isMaintenanceService(servicio);
+  const isFlexiblePriceSrv = isCustomSrv || isMaintSrv || servicio.precio_cop <= 0;
+
+  if (isCustomSrv && !detalleServicio) {
     return c.json(
       {
         ok: false,
-        error:
-          'Para Mantenimiento debes ingresar el valor acordado en la cotización (mínimo $1.000 COP).',
+        error: 'En Servicio Personalizado escribe qué trabajo vas a realizar (ej: Balayage + corte).',
+      },
+      400
+    );
+  }
+
+  if (isFlexiblePriceSrv && (!Number.isFinite(montoCustom) || montoCustom < 1000)) {
+    return c.json(
+      {
+        ok: false,
+        error: isCustomSrv
+          ? 'Para Servicio Personalizado debes ingresar el valor acordado (mínimo $1.000 COP).'
+          : 'Para Mantenimiento debes ingresar el valor acordado en la cotización (mínimo $1.000 COP).',
       },
       400
     );
@@ -1349,11 +1393,13 @@ apiRoutes.post('/admin/citas', async (c) => {
   const wompiReference = `${refPrefix}-${citaId.slice(0, 8).toUpperCase()}-${Date.now().toString(36).toUpperCase()}`;
 
   const servicioDisplayName = detalleServicio
-    ? `${servicio.nombre} (${detalleServicio})`
+    ? isCustomSrv
+      ? detalleServicio
+      : `${servicio.nombre} (${detalleServicio})`
     : servicio.nombre;
   const notaParts: string[] = [];
   if (detalleServicio) {
-    notaParts.push(`Mant: ${detalleServicio}`);
+    notaParts.push(isCustomSrv ? `Pers: ${detalleServicio}` : `Mant: ${detalleServicio}`);
   }
   if (cotizacionCode) {
     notaParts.push(`Cot: ${cotizacionCode}`);
@@ -1473,6 +1519,8 @@ apiRoutes.post('/admin/citas', async (c) => {
       cita_id: citaId,
       estado,
       metodo_pago: metodoPago,
+      servicio_nombre: servicioDisplayName,
+      detalle_servicio: detalleServicio || null,
       monto_total: montoTotal,
       monto_reembolso_80: montoReembolso80,
       wompi_reference: wompiReference,
@@ -1769,6 +1817,14 @@ apiRoutes.get('/admin/servicios', async (c) => {
     try {
       const mant = await ensureMaintenanceService(c.env.DB);
       servicios.push(mant);
+    } catch {
+      // Continuar sin bloquear el panel si la BD aún no permite escritura
+    }
+  }
+  if (!servicios.some((s) => isCustomService(s))) {
+    try {
+      const custom = await ensureCustomService(c.env.DB);
+      servicios.push(custom);
     } catch {
       // Continuar sin bloquear el panel si la BD aún no permite escritura
     }
@@ -2737,5 +2793,89 @@ apiRoutes.post('/admin/asistente-mama', async (c) => {
   return c.json({
     ok: true,
     reply,
+  });
+});
+
+// ============================================================================
+// 11. CONTROL DE GASTOS Y CAJA NETA (PANEL MAMÁ)
+// ============================================================================
+
+/**
+ * GET /api/admin/gastos
+ * PROTEGIDO (Solo Admin): Lista los gastos registrados del salón ordenados por fecha descendente.
+ */
+apiRoutes.get('/admin/gastos', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  const gastos = await listExpenses(c.env);
+  return c.json({
+    ok: true,
+    gastos,
+  });
+});
+
+/**
+ * POST /api/admin/gastos
+ * PROTEGIDO (Solo Admin): Registra un nuevo gasto (insumos, arriendo, domicilios, equipo, etc.)
+ * para calcular automáticamente la Caja Neta y el balance por día/mes en el Calendario.
+ */
+apiRoutes.post('/admin/gastos', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  let body: {
+    fecha_ymd?: string;
+    categoria?: string;
+    concepto?: string;
+    monto_cop?: number;
+    metodo_pago?: string;
+    nota?: string;
+  };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ ok: false, error: 'Cuerpo JSON inválido' }, 400);
+  }
+
+  const result = await createExpense(c.env, body);
+  if (!result.ok || !result.gasto) {
+    return c.json({ ok: false, error: result.error || 'No se pudo registrar el gasto.' }, 400);
+  }
+
+  return c.json(
+    {
+      ok: true,
+      gasto: result.gasto,
+      mensaje: `Gasto ${result.gasto.id} registrado (${formatCOP(result.gasto.monto_cop)}).`,
+    },
+    201
+  );
+});
+
+/**
+ * DELETE /api/admin/gastos/:id
+ * PROTEGIDO (Solo Admin): Elimina un gasto registrado por su código (ej. GAS-101).
+ */
+apiRoutes.delete('/admin/gastos/:id', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  const id = c.req.param('id');
+  const res = await deleteExpense(c.env, id);
+  if (!res.ok) {
+    return c.json({ ok: false, error: res.error || 'No se pudo eliminar el gasto.' }, 404);
+  }
+
+  return c.json({
+    ok: true,
+    id,
+    deleted: true,
   });
 });

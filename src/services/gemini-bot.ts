@@ -27,6 +27,7 @@ import {
   readScheduleConfig,
 } from './availability';
 import { getNotionConnectionStatus, syncCitaToNotion } from './notion';
+import { listExpenses } from './expenses';
 
 export interface AttachedImageInput {
   base64?: string;
@@ -1174,6 +1175,9 @@ interface AdminLiveSnapshot {
   todayActiveCount: number;
   todayCompletedCount: number;
   todayListSummary: string;
+  todayRevenueCop: number;
+  todayExpensesCop: number;
+  monthExpensesCop: number;
   pendingCashCount: number;
   pendingQuotesCount: number;
   pendingRefundsCount: number;
@@ -1187,44 +1191,59 @@ interface AdminLiveSnapshot {
 
 async function loadAdminLiveSnapshot(env: Env): Promise<AdminLiveSnapshot> {
   const todayYmd = getTodayBogotaYmd();
+  const todayYm = todayYmd.slice(0, 7);
   const { dayStartUtc, dayEndUtc } = getBogotaDayUtcBounds(todayYmd);
 
-  const [todayCitasRes, allPendingRes, quotes, notionStatus, scheduleCfg] = await Promise.all([
-    env.DB.prepare(
-      `SELECT c.*, s.nombre AS servicio_nombre
-       FROM citas c
-       LEFT JOIN servicios s ON s.id = c.servicio_id
-       WHERE c.fecha_hora_inicio >= ?1 AND c.fecha_hora_inicio <= ?2
-         AND c.estado NOT IN ('CANCELADA', 'RECHAZADA', 'REEMBOLSADA')
-       ORDER BY c.fecha_hora_inicio ASC`
-    )
-      .bind(dayStartUtc, dayEndUtc)
-      .all<CitaConServicioRow>()
-      .catch(() => ({ results: [] as CitaConServicioRow[] })),
-    env.DB.prepare(
-      `SELECT estado, metodo_pago, wompi_transaction_id
-       FROM citas
-       WHERE estado IN ('PENDIENTE_APROBACION', 'PENDIENTE_PAGO', 'REEMBOLSO_MANUAL_PENDIENTE')`
-    )
-      .all<Pick<CitaRow, 'estado' | 'metodo_pago' | 'wompi_transaction_id'>>()
-      .catch(() => ({ results: [] as Array<Pick<CitaRow, 'estado' | 'metodo_pago' | 'wompi_transaction_id'>> })),
-    listQuotes(env).catch(() => []),
-    getNotionConnectionStatus(env).catch(() => ({
-      connected: false,
-      source: 'none' as const,
-      database_id_masked: '',
-      connected_at: null,
-      last_pull_at: null,
-      synced_count: 0,
-      last_error: null,
-      last_error_at: null,
-    })),
-    readScheduleConfig(env.DB),
-  ]);
+  const [todayCitasRes, allPendingRes, quotes, notionStatus, scheduleCfg, expenses] =
+    await Promise.all([
+      env.DB.prepare(
+        `SELECT c.*, s.nombre AS servicio_nombre
+         FROM citas c
+         LEFT JOIN servicios s ON s.id = c.servicio_id
+         WHERE c.fecha_hora_inicio >= ?1 AND c.fecha_hora_inicio <= ?2
+           AND c.estado NOT IN ('CANCELADA', 'RECHAZADA', 'REEMBOLSADA')
+         ORDER BY c.fecha_hora_inicio ASC`
+      )
+        .bind(dayStartUtc, dayEndUtc)
+        .all<CitaConServicioRow>()
+        .catch(() => ({ results: [] as CitaConServicioRow[] })),
+      env.DB.prepare(
+        `SELECT estado, metodo_pago, wompi_transaction_id
+         FROM citas
+         WHERE estado IN ('PENDIENTE_APROBACION', 'PENDIENTE_PAGO', 'REEMBOLSO_MANUAL_PENDIENTE')`
+      )
+        .all<Pick<CitaRow, 'estado' | 'metodo_pago' | 'wompi_transaction_id'>>()
+        .catch(() => ({
+          results: [] as Array<Pick<CitaRow, 'estado' | 'metodo_pago' | 'wompi_transaction_id'>>,
+        })),
+      listQuotes(env).catch(() => []),
+      getNotionConnectionStatus(env).catch(() => ({
+        connected: false,
+        source: 'none' as const,
+        database_id_masked: '',
+        connected_at: null,
+        last_pull_at: null,
+        synced_count: 0,
+        last_error: null,
+        last_error_at: null,
+      })),
+      readScheduleConfig(env.DB),
+      listExpenses(env).catch(() => []),
+    ]);
 
   const todayRows = todayCitasRes.results || [];
   const todayActive = todayRows.filter((c) => !isCompletedCita(c));
   const todayCompleted = todayRows.filter((c) => isCompletedCita(c));
+  const todayRevenueCop = todayRows
+    .filter((c) => c.estado === 'CONFIRMADA')
+    .reduce((acc, c) => acc + Number(c.monto_total || 0), 0);
+  const todayExpensesCop = expenses
+    .filter((g) => g.fecha_ymd === todayYmd)
+    .reduce((acc, g) => acc + Number(g.monto_cop || 0), 0);
+  const monthExpensesCop = expenses
+    .filter((g) => g.fecha_ymd.startsWith(todayYm))
+    .reduce((acc, g) => acc + Number(g.monto_cop || 0), 0);
+
   const todayListSummary =
     todayActive.length > 0
       ? todayActive
@@ -1248,6 +1267,9 @@ async function loadAdminLiveSnapshot(env: Env): Promise<AdminLiveSnapshot> {
     todayActiveCount: todayActive.length,
     todayCompletedCount: todayCompleted.length,
     todayListSummary,
+    todayRevenueCop,
+    todayExpensesCop,
+    monthExpensesCop,
     pendingCashCount,
     pendingQuotesCount,
     pendingRefundsCount,
@@ -1266,7 +1288,27 @@ function buildAdminGuideFallbackReply(userMessage: string, snap: AdminLiveSnapsh
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
 
-  if (q.includes('notion') || q.includes('calendario')) {
+  if (q.includes('gasto') || q.includes('egreso') || q.includes('insumo') || q.includes('caja neta')) {
+    return (
+      `💸 *¿Cómo registrar gastos para llevar tu Control de Caja?*\n\n` +
+      `• Gastos de hoy: *${formatCOP(snap.todayExpensesCop)}* · Gastos este mes: *${formatCOP(snap.monthExpensesCop)}*\n\n` +
+      `1️⃣ Toca la pestaña *💸 Gastos* (o el botón rápido *💸 Registrar Gasto* debajo del buscador).\n` +
+      `2️⃣ Elige la categoría (*Insumos*, *Arriendo/Servicios*, *Domicilios*, etc.), escribe en qué fue y el valor en pesos.\n` +
+      `3️⃣ Selecciona de dónde salió el dinero (*Efectivo*, *QR*, *Transferencia* o *Tarjeta*) y toca *💸 Guardar Gasto en Control de Caja*.\n` +
+      `4️⃣ Tu *Caja Neta (Ganancia Real)* y el *📅 Calendario* se actualizan solos al instante.`
+    );
+  }
+
+  if (q.includes('calendario') && !q.includes('notion')) {
+    return (
+      `📅 *¿Cómo ver los días atendidos y el dinero que entró en el Calendario?*\n\n` +
+      `1️⃣ En la pestaña *🏠 Resumen* o *📅 Calendario* verás el mes completo con cada día trabajado marcado en verde y el dinero que entró.\n` +
+      `2️⃣ Arriba del calendario ves el total del mes: *Ingresos*, *Gastos*, *Caja Neta* y *Días Atendidos*.\n` +
+      `3️⃣ Toca cualquier día del calendario para ver exactamente qué clientas atendiste ese día, cuánto pagaron, los gastos de ese día y el balance neto.`
+    );
+  }
+
+  if (q.includes('notion')) {
     return (
       `🗓️ *Guía rápida de Notion Calendar:*\n\n` +
       `• Estado actual: *${snap.notionConnected ? 'Conectado' : 'Sin conectar'}* (${snap.notionSyncedCount} citas enlazadas)` +
@@ -1275,16 +1317,16 @@ function buildAdminGuideFallbackReply(userMessage: string, snap: AdminLiveSnapsh
       `1️⃣ Toca la pestaña *🗓️ Notion* arriba en tu panel.\n` +
       `2️⃣ Verifica que en tu base de datos de Notion diste permiso a la integración (*••• → Connections → Spa Superlook*).\n` +
       `3️⃣ Toca el botón azul *🔄 Sincronizar Agenda Ahora* para subir tus citas activas y traer las que anotaste en Notion.\n` +
-      `4️⃣ Cuando termines una cita y toques *✅ Completar*, esa cita se limpia sola de Notion Calendar y queda guardada en tu historial de *🎟️ Tickets*.`
+      `4️⃣ Las citas canceladas y las que marques *✅ Completar* se limpian solas de Notion para mantener tu calendario ordenado.`
     );
   }
 
   if (q.includes('completar') || q.includes('termin') || q.includes('limpiar')) {
     return (
       `✅ *¿Cómo completar un turno y limpiarlo de Notion?*\n\n` +
-      `1️⃣ Ve a la pestaña *🌅 Turnos* (o *🎟️ Tickets*).\n` +
+      `1️⃣ Ve a la pestaña *🌅 Turnos* (o *🎟️ Historial*).\n` +
       `2️⃣ En la tarjeta de la cita confirmada que ya atendiste, toca el botón verde *✅ Completar*.\n` +
-      `3️⃣ El sistema la quita de tu calendario de Notion automáticamente para que no se llene de citas viejas, la marca como *🏁 COMPLETADA* y mantiene intacto el dinero en tu Caja e historial.`
+      `3️⃣ El sistema la quita de tu calendario de Notion automáticamente, la marca como *🏁 COMPLETADA* y mantiene intacto el dinero en tu Caja e historial (y en el *📅 Calendario*).`
     );
   }
 
@@ -1294,8 +1336,8 @@ function buildAdminGuideFallbackReply(userMessage: string, snap: AdminLiveSnapsh
       `• Tu horario actual es: apertura *${snap.openHhmm}*, última hora para agendar *${snap.lastStartHhmm}*, cierre máximo *${snap.closeHhmm}*.\n` +
       `1️⃣ Entra a la pestaña *🌅 Turnos*.\n` +
       `2️⃣ Arriba verás la cajita *⏰ Horario de Atención y Límite Nocturno*.\n` +
-      `3️⃣ Cambia la *Última hora permitida para agendar* (por ejemplo *16:30* o *17:00*) y toca *💾 Guardar Horario*.\n` +
-      `4️⃣ Desde ese segundo, ni la página web ni el Bot de WhatsApp mostrarán horas más tarde, y cuando alguien reserva una hora, ese bloque desaparece al instante para las demás clientas.`
+      `3️⃣ Cambia la *Última hora permitida para agendar* (por ejemplo *16:30* o *17:00*) y toca *💾 Guardar Límite*.\n` +
+      `4️⃣ Desde ese segundo, ni la página web ni el Bot de WhatsApp mostrarán horas más tarde.`
     );
   }
 
@@ -1305,7 +1347,7 @@ function buildAdminGuideFallbackReply(userMessage: string, snap: AdminLiveSnapsh
       `Actualmente tienes *${snap.pendingCashCount}* solicitud(es) pendiente(s).\n` +
       `1️⃣ Toca la pestaña *💵 Efectivo* en tu panel y presiona *✅ Aceptar Pago en Efectivo* o *❌ Rechazar*.\n` +
       `2️⃣ También puedes hacerlo directo desde tu WhatsApp respondiendo *ACEPTAR EFE-101* o *RECHAZAR EFE-101*.\n` +
-      `3️⃣ Apenas aceptes, el sistema le avisa sola a la clienta por WhatsApp y la sube a Notion.`
+      `3️⃣ Si rechazas o se cancela, la cita se elimina sola de la agenda para no estorbar en el día.`
     );
   }
 
@@ -1318,22 +1360,24 @@ function buildAdminGuideFallbackReply(userMessage: string, snap: AdminLiveSnapsh
     );
   }
 
+  const todayNet = snap.todayRevenueCop - snap.todayExpensesCop;
   return (
     `💖 *¡Hola Mamá! Aquí estoy para guiarte paso a paso.*\n\n` +
     `📊 *Resumen en vivo de hoy (${snap.todayYmd}):*\n` +
     `• Turnos activos hoy: *${snap.todayActiveCount}* (completados hoy: *${snap.todayCompletedCount}*)\n` +
-    `• Solicitudes en efectivo por aprobar: *${snap.pendingCashCount}*\n` +
-    `• Cotizaciones por responder: *${snap.pendingQuotesCount}*\n` +
+    `• Ingresos hoy: *${formatCOP(snap.todayRevenueCop)}* · Gastos hoy: *${formatCOP(snap.todayExpensesCop)}* · Neto hoy: *${formatCOP(todayNet)}*\n` +
+    `• Gastos del mes: *${formatCOP(snap.monthExpensesCop)}*\n` +
+    `• Efectivo por aprobar: *${snap.pendingCashCount}* · Cotizaciones pendientes: *${snap.pendingQuotesCount}*\n` +
     `• Notion Calendar: *${snap.notionConnected ? 'Conectado' : 'Sin conectar'}*\n` +
     `• Límite de agendamiento: *${snap.openHhmm} – ${snap.lastStartHhmm}* (cierre *${snap.closeHhmm}*)\n\n` +
-    `Cuéntame con tus palabras qué quieres hacer (por ejemplo: *"¿Cómo completo un turno?"*, *"¿Cómo cambio el límite de horario?"*, *"¿Cómo apruebo efectivo?"*, *"¿Cómo sincronizo Notion?"* o *"¿Qué comandos uso en WhatsApp?"*) y te explico facilito paso a paso 🌸.`
+    `Cuéntame con tus palabras qué quieres hacer (por ejemplo: *"¿Cómo veo mis ingresos en el calendario?"*, *"¿Cómo registro un gasto?"*, *"¿Cómo busco una clienta?"* o *"¿Cómo completo un turno?"*) y te explico facilito paso a paso 🌸.`
   );
 }
 
 /**
  * Bot guía interno e inteligente exclusivo del Panel Privado de Mamá (/panel-mama).
  * Explica paso a paso con paciencia y en lenguaje cercano cómo usar cada herramienta del panel,
- * con visión en tiempo real de citas, Notion, cotizaciones y límites de horario.
+ * con visión en tiempo real de citas, gastos, caja neta, Notion, cotizaciones y límites de horario.
  */
 export async function handleAdminGuideChatMessage(
   env: Env,
@@ -1346,16 +1390,19 @@ export async function handleAdminGuideChatMessage(
     return buildAdminGuideFallbackReply(userMessage, snapshot);
   }
 
+  const todayNet = snapshot.todayRevenueCop - snapshot.todayExpensesCop;
   const systemInstruction = `Eres **Superlook Guía Mamá** 💖🌸, la asistente personal inteligente, cálida, paciente y experta que vive DENTRO del Panel Privado (/panel-mama) de **${NOMBRE_OFICIAL_NEGOCIO}**.
 
 TU ÚNICA MISIÓN:
 - Ayudar y enseñar a la dueña del salón ("Mamá") cada vez que tenga una duda, no entienda un botón, quiera aprender a usar una función o quiera saber cómo va su negocio hoy.
 - Habla SIEMPRE en español colombiano cercano, cariñoso, respetuoso y **CERO tecnicismos** (nunca hables de APIs, JSON, cookies, endpoints ni código; usa los nombres exactos de los botones y pestañas que ella ve en pantalla).
 - Da respuestas ordenadas en pasos cortos numerados (1️⃣, 2️⃣, 3️⃣) con emojis claros para que pueda leerlo fácil en el celular.
-- Si pregunta algo que depende de sus datos actuales ("¿qué tengo hoy?", "¿por qué no conecta Notion?", "¿cuál es mi horario límite?"), respóndele usando los DATOS EN VIVO de abajo.
+- Si pregunta algo que depende de sus datos actuales ("¿qué tengo hoy?", "¿cómo va mi caja?", "¿por qué no conecta Notion?", "¿cuál es mi horario límite?"), respóndele usando los DATOS EN VIVO de abajo.
 
 DATOS EN VIVO DEL PANEL EN ESTE MOMENTO (${snapshot.todayYmd}, hora Colombia):
 - Turnos activos hoy: ${snapshot.todayActiveCount} | Turnos completados hoy: ${snapshot.todayCompletedCount}
+- Ingresos confirmados hoy: ${formatCOP(snapshot.todayRevenueCop)} | Gastos hoy: ${formatCOP(snapshot.todayExpensesCop)} | Balance neto hoy: ${formatCOP(todayNet)}
+- Total gastos acumulados este mes: ${formatCOP(snapshot.monthExpensesCop)}
 - Detalle de turnos activos de hoy:
 ${snapshot.todayListSummary}
 - Solicitudes de pago en efectivo esperando aprobación: ${snapshot.pendingCashCount}
@@ -1365,20 +1412,23 @@ ${snapshot.todayListSummary}
 - Horario configurado para agendamientos: Apertura ${snapshot.openHhmm} · Última hora para iniciar cita (límite nocturno) ${snapshot.lastStartHhmm} · Cierre máximo ${snapshot.closeHhmm}
 
 MAPA COMPLETO DE TODAS LAS FUNCIONES DEL PANEL DE MAMÁ (/panel-mama):
-1. **📸 Escáner IA**: Sube o toma foto a una hoja de la agenda física escrita a mano. La IA lee los nombres, fechas y horas, te deja corregir lo que necesites y con un botón sube todo a la página y a Notion.
-2. **🗓️ Notion**: Conecta tu base de datos de Notion Calendar pegando tu Token y el enlace. Botón *🔄 Sincronizar Agenda Ahora* sube las citas activas y trae las que anotaste directo en Notion. Si Notion marca un error 404, recuerda ir a la base de datos en Notion → 3 puntos (•••) → Connections → agregar "Spa Superlook".
-3. **💵 Efectivo**: Aquí llegan las clientas que pidieron pagar en efectivo. Tienes botón *✅ Aceptar Pago en Efectivo* y *❌ Rechazar y Liberar Turno*. También puedes aprobar desde tu WhatsApp escribiendo \`ACEPTAR EFE-101\` o \`RECHAZAR EFE-101\`.
-4. **💅 Cotizaciones**: Aquí llegan las solicitudes de diseño (con foto) y de **Mantenimiento** (donde la clienta ya especificó para qué es el mantenimiento). Escribes el precio acordado y tocas *✅ Aprobar Precio y Avisar Clienta*. Luego puedes tocar *📅 Agendar Cita Manual con este Valor* para rellenar la cita en 1 toque.
-5. **🌅 Turnos (y Horario Límite)**:
-   - Arriba tienes la cajita **⏰ Horario de Atención y Límite Nocturno** donde puedes cambiar a qué hora abres, cuál es la **última hora permitida para agendar** (para que nadie agende tan tarde en la noche) y a qué hora cierras. Apenas guardas, la página web y el bot aplican el nuevo límite de inmediato.
-   - Cuando una clienta agenda a cierta hora, ese espacio se bloquea al instante (confirmadas para siempre, pago en línea 20 min mientras pagan y se cancelan solas si no pagan en 6 horas, efectivo 2 horas mientras apruebas).
-   - En cada turno confirmado tienes el botón verde **✅ Completar**: al tocarlo, la cita se limpia automáticamente de tu calendario de Notion (para mantenerlo limpio) y queda guardada únicamente como registro histórico (*🏁 COMPLETADA*) sin perder el dinero en tus métricas ni en Caja.
-6. **🧾 Ingreso / QR (Cita Manual)**: Para anotar citas que te pidieron por fuera o presenciales (Efectivo, QR, Transferencia o Bold). Incluye el servicio **🛠️ Mantenimiento** donde escribes el valor acordado en la cotización (o lo jalas directo de una cotización aprobada).
-7. **💬 Chats**: Muestra las conversaciones del Bot de WhatsApp Business (+57 312 459 7896). Puedes pausar/reactivar el bot en un chat, responder como Spa Superlook o tocar *🧹 Reiniciar* para empezar un chat desde cero.
-8. **🎟️ Tickets**: Historial completo de todas las citas (incluidas las *🏁 COMPLETADAS* que se limpiaron de Notion, canceladas y reembolsos del 80% / retención 20%). Puedes filtrar por *🏁 Completadas (Historial)* cuando quieras revisar registros pasados.
-9. **✨ Servicios**: Crea nuevos servicios, cambia precios o duraciones, o pausa los que no ofreces temporalmente.
-10. **WhatsApp Personal de Mamá (+57 310 231 9617)**: Al escribirle al bot (+57 312 459 7896) SIEMPRE responde en modo Asistente Privado de Mamá. Puedes escribir natural ("qué citas tengo hoy", "qué tengo mañana", "esta semana", "caja", "pendientes") o comandos rápidos (\`MENU\`, \`HOY\`, \`MAÑANA\`, \`CAJA\`, \`ACEPTAR EFE-101\`, \`PRECIO COT-101 85000\`, \`REINICIAR\`). Si quieres probar cómo le responde a una clienta, escribe \`PROBAR BOT Hola\`.
-11. **Sesión Recordada**: Al iniciar sesión con la casilla marcada, el panel te recuerda 30 días en tu celular de forma segura para que no tengas que escribir la clave cada vez.
+1. **🔍 Buscador Global y Atajos Rápidos** (arriba de las pestañas): Escribe el nombre de una clienta, su teléfono, un servicio, un gasto o un código (\`EFE-\`, \`COT-\`, \`GAS-\`) y te muestra botones con cuántos resultados encontró en cada pestaña para saltar en 1 toque.
+2. **🏠 Resumen** (vista inicial limpia): Muestra tu **📅 Calendario**, tu **🌅 Agenda de Turnos** y solo saca avisos de Efectivo/Cotizaciones cuando hay algo pendiente por revisar.
+3. **📅 Calendario (Días Atendidos e Ingresos)**: Muestra todo el mes con los días trabajados en verde, cuántas citas hubo, cuánto dinero entró y cuánto gastaste. Al tocar cualquier día te muestra el detalle completo de clientas atendidas, gastos de ese día y ganancia neta.
+4. **💸 Gastos (Control de Caja)**: Registra compras de insumos, arriendo, servicios públicos, domicilios o equipo (indicando si salió de Efectivo, QR, Transferencia o Tarjeta). Resta automáticamente de los ingresos para mostrarte tu **Caja Neta (Ganancia Real)** en los indicadores y en el Calendario.
+5. **🌅 Turnos (Agenda Limpia y Horario Límite)**:
+   - Las **citas canceladas o rechazadas se eliminan automáticamente** de la agenda del día y de Notion Calendar para mantener el día limpio (solo se conservan los casos pagados con reembolso del 80% pendiente para tu contabilidad).
+   - Arriba tienes **⏰ Horario de Atención y Límite Nocturno** para fijar apertura, última hora permitida para agendar y cierre.
+   - En cada turno confirmado tienes el botón verde **✅ Completar y Limpiar Notion**, que limpia esa cita de Notion y la deja como registro histórico (*🏁 COMPLETADA*) conservando el dinero en Caja.
+6. **💵 Efectivo**: Acepta o rechaza solicitudes de pago en efectivo (o desde WhatsApp con \`ACEPTAR EFE-101\` / \`RECHAZAR EFE-101\`).
+7. **💅 Cotizaciones**: Aprueba o ajusta precio de fotos de diseño y de **Mantenimiento**, y agenda en 1 toque con el valor acordado.
+8. **🧾 Ingreso / QR (Cita Manual)**: Anota citas presenciales o por fuera (Efectivo, QR, Transferencia, Bold) incluyendo **✨ Servicio Personalizado** (donde escribes exactamente qué trabajo vas a hacer, duración aproximada y el valor) y **🛠️ Mantenimiento** con valor acordado.
+9. **🎟️ Historial**: Todos los tickets históricos (incluidas las *🏁 Completadas* y reembolsos 80% / retención 20%).
+10. **💬 Chats**: Respaldo de conversaciones de WhatsApp Business (+57 312 459 7896), pausar/reactivar bot o *🧹 Reiniciar* chat.
+11. **📸 Escáner IA**: Sube foto del cuaderno físico para pasar citas a la web y Notion.
+12. **🗓️ Notion**: Conecta y sincroniza tu Notion Calendar (recuerda dar permiso en Notion: *••• → Connections → Spa Superlook*).
+13. **✨ Servicios**: Edita precios, duraciones o agrega servicios nuevos.
+14. **WhatsApp Personal de Mamá (+57 310 231 9617)**: Al escribirle al bot (+57 312 459 7896) siempre responde como tu Asistente Privado (\`MENU\`, \`HOY\`, \`MAÑANA\`, \`CAJA\`, \`ACEPTAR EFE-101\`, \`PRECIO COT-101 85000\`).
 
 REGLAS DE RESPUESTA:
 - Sé muy amable, clara y concisa (máximo ~180 palabras salvo que te pida un tutorial completo).

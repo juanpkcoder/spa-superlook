@@ -408,9 +408,9 @@ export async function calcularBloquesDisponiblesFast(
 let lastUnpaidCleanupAt = 0;
 
 /**
- * Cancela automáticamente los turnos que llevan más de 6 horas en estado `PENDIENTE_PAGO`
+ * Elimina automáticamente los turnos que llevan más de 6 horas en estado `PENDIENTE_PAGO`
  * sin haber recibido pago (excluyendo solicitudes de efectivo que esperan aprobación de Mamá),
- * evitando acumulación de tickets vencidos en la base de datos y el dashboard.
+ * manteniendo la agenda del día y la base de datos completamente limpias.
  */
 export async function cancelExpiredUnpaidCitas(
   db: D1Database,
@@ -444,21 +444,57 @@ export async function cancelExpiredUnpaidCitas(
 
   await db
     .prepare(
-      `UPDATE citas
-       SET estado = 'CANCELADA',
-           wompi_transaction_id = CASE
-             WHEN COALESCE(wompi_transaction_id, '') = '' THEN ?3
-             ELSE wompi_transaction_id || ' · ' || ?3
-           END
+      `DELETE FROM citas
        WHERE estado = 'PENDIENTE_PAGO'
          AND COALESCE(wompi_transaction_id, '') != ?1
          AND created_at <= ?2`
     )
-    .bind(CASH_PENDING_TX_MARKER, cutoffIso, UNPAID_EXPIRED_TX_MARKER)
+    .bind(CASH_PENDING_TX_MARKER, cutoffIso)
     .run();
 
   return {
     cancelledCount: expiredIds.length,
     cancelledIds: expiredIds,
+  };
+}
+
+let lastCancelledPurgeAt = 0;
+
+/**
+ * Elimina automáticamente citas en estado CANCELADA o RECHAZADA para limpiar la agenda del día
+ * (conservando siempre REEMBOLSO_MANUAL_PENDIENTE y REEMBOLSADA para control contable del 80%/20%).
+ */
+export async function purgeCancelledCitas(
+  db: D1Database,
+  options: { minIntervalMs?: number; nowMs?: number } = {}
+): Promise<{ deletedCount: number; deletedIds: string[] }> {
+  const nowMs = options.nowMs ?? Date.now();
+  const minIntervalMs = options.minIntervalMs ?? 0;
+
+  if (minIntervalMs > 0 && lastCancelledPurgeAt > 0 && nowMs - lastCancelledPurgeAt < minIntervalMs) {
+    return { deletedCount: 0, deletedIds: [] };
+  }
+  lastCancelledPurgeAt = nowMs;
+
+  const { results: rows } = await db
+    .prepare(
+      `SELECT id FROM citas
+       WHERE estado IN ('CANCELADA', 'RECHAZADA')
+       LIMIT 200`
+    )
+    .all<{ id: string }>();
+
+  const deletedIds = (rows || []).map((r) => r.id);
+  if (deletedIds.length === 0) {
+    return { deletedCount: 0, deletedIds: [] };
+  }
+
+  await db
+    .prepare(`DELETE FROM citas WHERE estado IN ('CANCELADA', 'RECHAZADA')`)
+    .run();
+
+  return {
+    deletedCount: deletedIds.length,
+    deletedIds,
   };
 }

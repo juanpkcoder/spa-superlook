@@ -700,6 +700,21 @@ export async function syncCitaToNotion(
       return { ok: true, skipped: true };
     }
 
+    // Las citas canceladas, rechazadas o reembolsadas se eliminan/archivan automáticamente de Notion para limpiar la agenda del día
+    if (
+      cita.estado === 'CANCELADA' ||
+      cita.estado === 'RECHAZADA' ||
+      cita.estado === 'REEMBOLSADA'
+    ) {
+      const archivedRes = await archiveCitaFromNotion(env, cita.id);
+      return {
+        ok: archivedRes.ok,
+        pageId: archivedRes.pageId,
+        skipped: !archivedRes.archived,
+        error: archivedRes.error,
+      };
+    }
+
     const dbId = normalizeNotionId(cfg.databaseId);
     let syncState = await readNotionSyncState(env.DB);
     let schema: NotionSchemaInfo = {
@@ -1278,16 +1293,17 @@ async function executeSyncNotionBidirectional(
           continue;
         }
 
-        // Caso B: Mamá rechazó desde Notion una solicitud de pago en efectivo
+        // Caso B: Mamá rechazó desde Notion una solicitud de pago en efectivo -> eliminar para limpiar agenda
         if (wasPendingCash && notionEstado === 'CANCELADA') {
-          await env.DB.prepare(
-            `UPDATE citas
-             SET estado = 'CANCELADA',
-                 wompi_transaction_id = 'EFECTIVO_RECHAZADO_NOTION'
-             WHERE id = ?1`
-          )
-            .bind(existingCita.id)
-            .run();
+          await env.DB.prepare('DELETE FROM citas WHERE id = ?1').bind(existingCita.id).run();
+          delete syncState.citaToPage[existingCita.id];
+          delete syncState.pageToCita[page.id];
+          if (!page.archived && !page.in_trash) {
+            await notionFetch(cfg.token, `/pages/${page.id}`, {
+              method: 'PATCH',
+              body: { archived: true },
+            }).catch(() => {});
+          }
 
           pulledRejectedCash++;
 
@@ -1306,15 +1322,28 @@ async function executeSyncNotionBidirectional(
           continue;
         }
 
-        // Caso C: Mamá canceló una cita confirmada o reagendó fecha/hora en Notion Calendar
+        // Caso C: Mamá canceló una cita o reagendó fecha/hora en Notion Calendar
         const shouldCancel =
           notionEstado === 'CANCELADA' &&
           existingCita.estado !== 'CANCELADA' &&
           existingCita.estado !== 'REEMBOLSADA' &&
           existingCita.estado !== 'REEMBOLSO_MANUAL_PENDIENTE';
 
-        if (shouldCancel || startChanged || endChanged) {
-          const nextEstado = shouldCancel ? 'CANCELADA' : existingCita.estado;
+        if (shouldCancel) {
+          await env.DB.prepare('DELETE FROM citas WHERE id = ?1').bind(existingCita.id).run();
+          delete syncState.citaToPage[existingCita.id];
+          delete syncState.pageToCita[page.id];
+          if (!page.archived && !page.in_trash) {
+            await notionFetch(cfg.token, `/pages/${page.id}`, {
+              method: 'PATCH',
+              body: { archived: true },
+            }).catch(() => {});
+          }
+          pulledUpdated++;
+          continue;
+        }
+
+        if (startChanged || endChanged) {
           const nextMonto = valorProp && valorProp >= 5000 ? valorProp : existingCita.monto_total;
           const nextReembolso = Math.round(nextMonto * 0.8);
           const nextMetodo = metodoProp
@@ -1323,16 +1352,14 @@ async function executeSyncNotionBidirectional(
 
           await env.DB.prepare(
             `UPDATE citas
-             SET estado = ?1,
-                 fecha_hora_inicio = ?2,
-                 fecha_hora_fin = ?3,
-                 monto_total = ?4,
-                 monto_reembolso_80 = ?5,
-                 metodo_pago = ?6
-             WHERE id = ?7`
+             SET fecha_hora_inicio = ?1,
+                 fecha_hora_fin = ?2,
+                 monto_total = ?3,
+                 monto_reembolso_80 = ?4,
+                 metodo_pago = ?5
+             WHERE id = ?6`
           )
             .bind(
-              nextEstado,
               startIso,
               endIso,
               nextMonto,

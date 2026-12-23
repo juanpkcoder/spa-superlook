@@ -21,7 +21,7 @@ import {
   getBogotaDayUtcBounds,
   getTodayBogotaYmd,
 } from './availability';
-import { syncCitaToNotion } from './notion';
+import { archiveCitaFromNotion, syncCitaToNotion } from './notion';
 import { parseChatSession } from './gemini-bot';
 import { listQuotes } from './quotes';
 
@@ -345,16 +345,9 @@ export async function resolveCashApprovalRequest(
     return { ok: true, cita: updatedCita };
   }
 
-  // RECHAZAR: liberar el turno inmediatamente
+  // RECHAZAR: eliminar automáticamente para liberar el turno y mantener limpia la agenda del día
   const motivo = (params.motivo || '').trim();
-  await env.DB.prepare(
-    `UPDATE citas
-     SET estado = 'CANCELADA',
-         wompi_transaction_id = ?1
-     WHERE id = ?2`
-  )
-    .bind(`EFECTIVO_RECHAZADO_${viaTag}`, cita.id)
-    .run();
+  await env.DB.prepare('DELETE FROM citas WHERE id = ?1').bind(cita.id).run();
 
   const updatedCita: CitaConServicioRow = {
     ...cita,
@@ -373,7 +366,7 @@ export async function resolveCashApprovalRequest(
     cleanPhone && cleanPhone !== '0000000000'
       ? sendWhatsAppText(env, cleanPhone, clientRejectMsg)
       : Promise.resolve(),
-    syncCitaToNotion(env, updatedCita),
+    archiveCitaFromNotion(env, cita.id),
   ]);
 
   return { ok: true, cita: updatedCita };

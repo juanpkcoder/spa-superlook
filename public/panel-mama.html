@@ -96,24 +96,156 @@
           </div>
         </div>
 
-        <!-- 1. Tarjetas de Métricas y Finanzas -->
+        <!-- 1. Tarjetas de Métricas y Control de Caja Neta -->
         <div class="kpi-grid" id="adminKpiGrid"></div>
 
         <!-- 1B. Resumen de Caja Organizado por Medio de Pago -->
         <div class="payment-summary-strip" id="adminPaymentBreakdown"></div>
 
-        <!-- Selector rápido de secciones del Panel de Mamá -->
+        <!-- 1C. Buscador Global Inteligente y Atajos Rápidos -->
+        <div id="adminSearchDock" class="admin-search-dock">
+          <div class="admin-search-input-wrap">
+            <span class="admin-search-icon" aria-hidden="true">🔍</span>
+            <input
+              type="search"
+              id="adminGlobalSearch"
+              class="form-control admin-search-input"
+              placeholder="Buscar clienta, teléfono, servicio, gasto, mantenimiento o código (EFE-, COT-, GAS-)..."
+              oninput="handleAdminGlobalSearchInput(this.value)"
+              autocomplete="off"
+            />
+            <button
+              type="button"
+              id="btnClearAdminSearch"
+              class="admin-search-clear hidden"
+              onclick="clearAdminGlobalSearch()"
+              aria-label="Limpiar búsqueda"
+            >
+              ✕
+            </button>
+          </div>
+          <div class="admin-quick-shortcuts" aria-label="Accesos rápidos del panel">
+            <button type="button" class="quick-tag-pill" onclick="quickFilterAdminDay('today')">📅 Turnos Hoy</button>
+            <button type="button" class="quick-tag-pill" onclick="quickFilterAdminDay('tomorrow')">📆 Mañana</button>
+            <button type="button" class="quick-tag-pill" onclick="switchAdminSection('calendario')">🗓️ Calendario & Caja</button>
+            <button type="button" class="quick-tag-pill" onclick="openExpenseTabForDate()">💸 Registrar Gasto</button>
+            <button type="button" class="quick-tag-pill" onclick="quickFilterAdminCompleted()">🏁 Completadas</button>
+          </div>
+          <div id="adminSearchMatchesStrip" class="admin-search-matches hidden"></div>
+        </div>
+
+        <!-- Selector organizado de secciones del Panel de Mamá -->
         <div class="admin-subtabs" role="tablist" aria-label="Secciones del panel de administración">
-          <button type="button" class="admin-subtab active" data-section="all" onclick="switchAdminSection('all')">📋 Todo</button>
-          <button type="button" class="admin-subtab" data-section="escaner" onclick="switchAdminSection('escaner')">📸 Escáner IA</button>
-          <button type="button" class="admin-subtab" data-section="notion" onclick="switchAdminSection('notion')">🗓️ Notion <span id="adminNotionStatusDot"></span></button>
+          <button type="button" class="admin-subtab active" data-section="inicio" onclick="switchAdminSection('inicio')">🏠 Resumen</button>
+          <button type="button" class="admin-subtab" data-section="calendario" onclick="switchAdminSection('calendario')">📅 Calendario</button>
+          <button type="button" class="admin-subtab" data-section="turnos" onclick="switchAdminSection('turnos')">🌅 Turnos <span id="adminActiveTurnosBadge"></span></button>
+          <button type="button" class="admin-subtab" data-section="gastos" onclick="switchAdminSection('gastos')">💸 Gastos <span id="adminExpensesCountBadge"></span></button>
           <button type="button" class="admin-subtab" data-section="efectivo" onclick="switchAdminSection('efectivo')">💵 Efectivo <span id="adminCashPendingBadge"></span></button>
           <button type="button" class="admin-subtab" data-section="cotizaciones" onclick="switchAdminSection('cotizaciones')">💅 Cotizaciones <span id="adminQuotesPendingBadge"></span></button>
-          <button type="button" class="admin-subtab" data-section="turnos" onclick="switchAdminSection('turnos')">🌅 Turnos</button>
           <button type="button" class="admin-subtab" data-section="caja" onclick="switchAdminSection('caja')">🧾 Ingreso / QR</button>
+          <button type="button" class="admin-subtab" data-section="tickets" onclick="switchAdminSection('tickets')">🎟️ Historial</button>
           <button type="button" class="admin-subtab" data-section="chats" onclick="switchAdminSection('chats')">💬 Chats</button>
-          <button type="button" class="admin-subtab" data-section="tickets" onclick="switchAdminSection('tickets')">🎟️ Tickets</button>
+          <button type="button" class="admin-subtab" data-section="escaner" onclick="switchAdminSection('escaner')">📸 Escáner IA</button>
+          <button type="button" class="admin-subtab" data-section="notion" onclick="switchAdminSection('notion')">🗓️ Notion <span id="adminNotionStatusDot"></span></button>
           <button type="button" class="admin-subtab" data-section="servicios" onclick="switchAdminSection('servicios')">✨ Servicios</button>
+          <button type="button" class="admin-subtab" data-section="all" onclick="switchAdminSection('all')">📋 Todo</button>
+        </div>
+
+        <!-- 0A. Calendario Interactivo de Días Atendidos, Ingresos y Gastos -->
+        <div id="adminSecCalendario" class="card card-pink admin-panel-sec" style="margin-bottom: 1.35rem;">
+          <div class="card-header">
+            <div>
+              <h3>📅 Calendario de Días Atendidos, Ingresos y Caja</h3>
+              <p class="card-subtitle">Toca cualquier día para ver cuántas clientas se atendieron, qué dinero entró, los gastos del día y tu ganancia neta</p>
+            </div>
+            <div class="cal-nav-controls">
+              <button type="button" class="btn btn-secondary btn-sm" onclick="changeAdminCalendarMonth(-1)" aria-label="Mes anterior">◀</button>
+              <strong id="adminCalMonthLabel" class="cal-month-title">Mes Actual</strong>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="changeAdminCalendarMonth(1)" aria-label="Mes siguiente">▶</button>
+              <button type="button" class="btn btn-primary btn-sm" onclick="jumpAdminCalendarToday()">Hoy</button>
+            </div>
+          </div>
+
+          <div id="adminCalMonthStats" class="cal-month-stats"></div>
+
+          <div class="cal-weekdays" aria-hidden="true">
+            <span>Lun</span><span>Mar</span><span>Mié</span><span>Jue</span><span>Vie</span><span>Sáb</span><span>Dom</span>
+          </div>
+          <div id="adminCalGrid" class="cal-grid"></div>
+
+          <div id="adminCalDayDetail" class="cal-day-detail"></div>
+        </div>
+
+        <!-- 0B. Control de Gastos del Salón (Control de Caja) -->
+        <div id="adminSecGastos" class="card card-blue admin-panel-sec" style="margin-bottom: 1.35rem;">
+          <div class="card-header">
+            <div>
+              <h3>💸 Control de Gastos y Salidas de Caja</h3>
+              <p class="card-subtitle">Registra insumos, arriendo, domicilios o compras del salón para ver tu ganancia neta real automáticamente en KPIs y en el Calendario</p>
+            </div>
+            <div class="admin-filters-bar">
+              <input type="month" id="gasFilterMes" class="form-control select-sm" onchange="renderAdminExpenses()" title="Filtrar gastos por mes" />
+              <button type="button" class="btn btn-secondary btn-sm" onclick="clearExpenseMonthFilter()">Ver Todos</button>
+            </div>
+          </div>
+
+          <div id="adminExpensesSummary" class="cal-month-stats" style="margin-bottom: 1rem;"></div>
+
+          <form id="adminExpenseForm" class="service-admin-form" style="margin-bottom: 1rem;" onsubmit="handleAdminExpenseSubmit(event)">
+            <div class="form-group" style="margin-bottom:0.65rem;">
+              <label>Categoría del Gasto</label>
+              <div class="quick-tag-pills" id="gasCategoryPills" aria-label="Categorías de gasto">
+                <button type="button" class="quick-tag-pill active" data-cat="Insumos / Productos" onclick="selectExpenseCategory('Insumos / Productos')">💅 Insumos / Productos</button>
+                <button type="button" class="quick-tag-pill" data-cat="Arriendo / Servicios" onclick="selectExpenseCategory('Arriendo / Servicios')">🏠 Arriendo / Servicios</button>
+                <button type="button" class="quick-tag-pill" data-cat="Domicilios / Transporte" onclick="selectExpenseCategory('Domicilios / Transporte')">🛵 Domicilios / Transporte</button>
+                <button type="button" class="quick-tag-pill" data-cat="Equipo / Mantenimiento" onclick="selectExpenseCategory('Equipo / Mantenimiento')">✨ Equipo / Mantenimiento</button>
+                <button type="button" class="quick-tag-pill" data-cat="Publicidad / Marketing" onclick="selectExpenseCategory('Publicidad / Marketing')">📣 Publicidad</button>
+                <button type="button" class="quick-tag-pill" data-cat="Otros" onclick="selectExpenseCategory('Otros')">📌 Otros</button>
+              </div>
+              <input type="hidden" id="gasCategoria" value="Insumos / Productos" />
+            </div>
+
+            <div class="form-row">
+              <div class="form-group">
+                <label for="gasConcepto">¿En qué fue el gasto?</label>
+                <input type="text" id="gasConcepto" class="form-control" placeholder="Ej: Esmaltes semipermanentes, tinte, recibo de luz..." required />
+              </div>
+              <div class="form-group">
+                <label for="gasMonto">Valor del Gasto (COP)</label>
+                <input type="number" id="gasMonto" class="form-control" min="100" step="500" placeholder="Ej: 45000" required />
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group">
+                <label for="gasFecha">Fecha del Gasto</label>
+                <input type="date" id="gasFecha" class="form-control" required />
+              </div>
+              <div class="form-group">
+                <label for="gasNota">Nota o Proveedor (Opcional)</label>
+                <input type="text" id="gasNota" class="form-control" placeholder="Ej: Distribuidora centro / Factura #12" />
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label>¿De dónde salió el dinero?</label>
+              <div class="payment-method-pills" id="gasMetodoPills">
+                <button type="button" class="pay-pill active" data-method="EFECTIVO" onclick="selectExpensePaymentMethod('EFECTIVO')">💵 Efectivo</button>
+                <button type="button" class="pay-pill" data-method="QR" onclick="selectExpensePaymentMethod('QR')">📲 Código QR</button>
+                <button type="button" class="pay-pill" data-method="TRANSFERENCIA" onclick="selectExpensePaymentMethod('TRANSFERENCIA')">🏦 Transferencia</button>
+                <button type="button" class="pay-pill" data-method="TARJETA" onclick="selectExpensePaymentMethod('TARJETA')">💳 Tarjeta</button>
+              </div>
+              <input type="hidden" id="gasMetodoPago" value="EFECTIVO" />
+            </div>
+
+            <button type="submit" id="btnSaveExpense" class="btn btn-primary btn-block btn-animated">
+              💸 Guardar Gasto en Control de Caja
+            </button>
+          </form>
+
+          <div id="adminExpensesList" class="admin-list">
+            <div class="empty-state">Aún no has registrado gastos. Cuando anotes compras de insumos o pagos del salón aparecerán aquí.</div>
+          </div>
         </div>
 
         <!-- 1A. Escáner de Fotos de Agenda Física con Gemini Vision -> Supabase + Notion Calendar -->
@@ -282,27 +414,40 @@
 
             <div id="manMantenimientoBox" class="maintenance-helper-box hidden">
               <div class="maintenance-helper-header">
-                <strong>🛠️ Detalles de Mantenimiento & Valor Cotizado</strong>
-                <span>Se guarda en la agenda, WhatsApp y Notion</span>
+                <strong id="manHelperBoxTitle">🛠️ Detalles de Mantenimiento & Valor Cotizado</strong>
+                <span>Se guarda en la agenda, WhatsApp, Calendario y Notion</span>
               </div>
               <div class="form-row">
                 <div class="form-group" style="margin-bottom:0.55rem;">
-                  <label for="manCotizacionSelect">Cargar valor desde cotización aprobada (Opcional)</label>
-                  <select id="manCotizacionSelect" class="form-control" onchange="onManualApprovedQuoteSelect()">
-                    <option value="">— Ingresar datos y valor manualmente —</option>
+                  <label for="manDetalleMantenimiento" id="manDetalleLabel">¿Qué servicio o mantenimiento realizarás?</label>
+                  <input type="text" id="manDetalleMantenimiento" class="form-control" placeholder="Ej: Balayage + corte + ondas, Diseño uñas 3D, Retoque keratina..." />
+                </div>
+                <div class="form-group" id="manDuracionCustomGroup" style="margin-bottom:0.55rem;">
+                  <label for="manDuracionCustom">Duración aproximada (bloquea tu agenda)</label>
+                  <select id="manDuracionCustom" class="form-control">
+                    <option value="30">30 minutos</option>
+                    <option value="45">45 minutos</option>
+                    <option value="60" selected>1 hora (60 min)</option>
+                    <option value="90">1 hora 30 min</option>
+                    <option value="120">2 horas</option>
+                    <option value="150">2 horas 30 min</option>
+                    <option value="180">3 horas</option>
+                    <option value="240">4 horas</option>
                   </select>
                 </div>
-                <div class="form-group" style="margin-bottom:0.55rem;">
-                  <label for="manDetalleMantenimiento">¿Para qué es el mantenimiento? (Opcional)</label>
-                  <input type="text" id="manDetalleMantenimiento" class="form-control" placeholder="Ej: Uñas acrílicas, Retoque keratina, Pestañas..." />
-                </div>
               </div>
-              <div class="quick-tag-pills" aria-label="Accesos rápidos de mantenimiento">
+              <div class="form-group" style="margin-bottom:0.55rem;">
+                <label for="manCotizacionSelect">Cargar valor desde cotización aprobada (Opcional)</label>
+                <select id="manCotizacionSelect" class="form-control" onchange="onManualApprovedQuoteSelect()">
+                  <option value="">— Ingresar datos y valor manualmente —</option>
+                </select>
+              </div>
+              <div class="quick-tag-pills" aria-label="Accesos rápidos de servicio personalizado o mantenimiento">
                 <button type="button" class="quick-tag-pill" onclick="setManualMaintenanceDetail('Uñas acrílicas')">💅 Uñas acrílicas</button>
                 <button type="button" class="quick-tag-pill" onclick="setManualMaintenanceDetail('Semipermanente')">💅 Semipermanente</button>
                 <button type="button" class="quick-tag-pill" onclick="setManualMaintenanceDetail('Gel / Poligel')">💅 Gel / Poligel</button>
                 <button type="button" class="quick-tag-pill" onclick="setManualMaintenanceDetail('Keratina / Alisado')">✨ Keratina / Alisado</button>
-                <button type="button" class="quick-tag-pill" onclick="setManualMaintenanceDetail('Color / Retoque de raíz')">💇‍♀️ Color / Raíz</button>
+                <button type="button" class="quick-tag-pill" onclick="setManualMaintenanceDetail('Color / Balayage')">💇‍♀️ Color / Balayage</button>
                 <button type="button" class="quick-tag-pill" onclick="setManualMaintenanceDetail('Pestañas')">👁️ Pestañas</button>
               </div>
               <input type="hidden" id="manCotizacionCode" value="" />
@@ -525,12 +670,12 @@
             </div>
 
             <div class="quick-tag-pills admin-guide-chips" aria-label="Preguntas rápidas de ayuda">
-              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Cómo completo un turno y qué pasa en Notion?')">✅ ¿Cómo completo un turno?</button>
-              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Cómo reviso o arreglo la conexión con Notion Calendar?')">🗓️ Ayuda con Notion</button>
-              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Cómo pongo el límite de horario para que no agenden tan noche?')">⏰ Límite de horario</button>
-              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Qué turnos y pendientes tengo hoy en mi negocio?')">📋 ¿Qué tengo hoy?</button>
-              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Cómo cotizo y agendo un Mantenimiento?')">🛠️ Mantenimientos</button>
-              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Qué comandos puedo escribirle al bot desde mi WhatsApp?')">📱 Comandos WhatsApp</button>
+              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Cómo veo en el calendario los días que atendí y cuánto dinero entró?')">📅 Calendario e Ingresos</button>
+              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Cómo registro mis gastos para llevar el control de caja neta?')">💸 Registrar Gastos</button>
+              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Cómo completo un turno y qué pasa en Notion?')">✅ Completar turno</button>
+              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Cómo pongo el límite de horario para que no agenden tan noche?')">⏰ Límite nocturno</button>
+              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Cómo reviso o arreglo la conexión con Notion Calendar?')">🗓️ Ayuda Notion</button>
+              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Qué turnos, ingresos y gastos tengo hoy?')">📋 ¿Cómo va mi caja hoy?</button>
             </div>
 
             <div id="adminGuideMessages" class="web-chat-messages admin-guide-messages">
