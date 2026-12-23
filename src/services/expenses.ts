@@ -70,13 +70,26 @@ export async function listExpenses(env: Env): Promise<ExpenseRecord[]> {
   });
 }
 
+function parseCopInput(raw: unknown): number {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : NaN;
+  const str = String(raw ?? '').trim();
+  if (!str) return NaN;
+  const cleaned = str.replace(/[^\d.,-]/g, '');
+  if (!cleaned) return NaN;
+  // Formato colombiano con separadores de miles (ej: 45.000, 1.250.000, 45,000)
+  if (/^\d{1,3}([.,]\d{3})+$/.test(cleaned)) {
+    return Number(cleaned.replace(/[.,]/g, ''));
+  }
+  return Number(cleaned.replace(/,/g, ''));
+}
+
 export async function createExpense(
   env: Env,
   input: {
     fecha_ymd?: string;
     categoria?: string;
     concepto?: string;
-    monto_cop?: number;
+    monto_cop?: number | string;
     metodo_pago?: string;
     nota?: string;
   }
@@ -84,7 +97,7 @@ export async function createExpense(
   const concepto = String(input.concepto || '').trim();
   const categoria = String(input.categoria || 'Insumos / Productos').trim() || 'Insumos / Productos';
   const fechaYmd = String(input.fecha_ymd || getTodayBogotaYmd()).trim();
-  const montoRaw = Number(input.monto_cop);
+  const montoRaw = parseCopInput(input.monto_cop);
   const metodoRaw = String(input.metodo_pago || 'EFECTIVO').trim().toUpperCase() as ExpensePaymentMethod;
   const metodoPago: ExpensePaymentMethod = ALLOWED_METHODS.includes(metodoRaw) ? metodoRaw : 'EFECTIVO';
   const nota = String(input.nota || '').trim();

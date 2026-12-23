@@ -212,7 +212,7 @@
               </div>
               <div class="form-group">
                 <label for="gasMonto">Valor del Gasto (COP)</label>
-                <input type="number" id="gasMonto" class="form-control" min="100" step="500" placeholder="Ej: 45000" required />
+                <input type="text" inputmode="numeric" id="gasMonto" class="form-control" placeholder="Ej: 45000 o 45.000" autocomplete="off" required />
               </div>
             </div>
 
@@ -241,6 +241,7 @@
             <button type="submit" id="btnSaveExpense" class="btn btn-primary btn-block btn-animated">
               💸 Guardar Gasto en Control de Caja
             </button>
+            <div id="gasFormFeedback" class="inline-feedback hidden" role="status" aria-live="polite"></div>
           </form>
 
           <div id="adminExpensesList" class="admin-list">
@@ -405,7 +406,7 @@
               </div>
               <div class="form-group">
                 <label for="manMonto" id="manMontoLabel">Valor Recibido (COP)</label>
-                <input type="number" id="manMonto" class="form-control" min="1000" step="1000" placeholder="Ej: 120000" required />
+                <input type="text" inputmode="numeric" id="manMonto" class="form-control" placeholder="Ej: 120000 o 120.000" autocomplete="off" required />
                 <div id="manMontoHint" class="field-micro-hint hidden">
                   💡 Ingresa el valor acordado en la cotización con la clienta (o cárgala abajo en 1 toque).
                 </div>
@@ -630,7 +631,7 @@
                 </div>
                 <div class="form-group">
                   <label for="srvPrecio">Precio Total (COP)</label>
-                  <input type="number" id="srvPrecio" class="form-control" min="1000" step="1000" placeholder="Ej: 120000" required />
+                  <input type="text" inputmode="numeric" id="srvPrecio" class="form-control" placeholder="Ej: 120000" autocomplete="off" required />
                 </div>
               </div>
 
@@ -644,15 +645,21 @@
           </div>
         </div>
 
-        <!-- Botón Flotante y Modal del Bot Guía Interno Inteligente para Mamá -->
+        <!-- Ícono Flotante Compacto y Modal del Bot Guía Interno Inteligente para Mamá -->
         <button
           type="button"
           id="fabAdminGuideBtn"
           class="fab-concierge fab-admin-guide"
           onclick="openAdminGuideModal()"
-          aria-label="Abrir Bot Guía para Mamá"
+          aria-label="Abrir Bot Guía IA para Mamá"
+          title="Bot Guía IA · Ayuda paso a paso"
         >
-          💡 ¿Ayuda, Mamá? · Bot Guía IA
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z" fill="currentColor" stroke="none"></path>
+            <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z" fill="currentColor" stroke="none"></path>
+            <path d="M5 16l.65 1.35L7 18l-1.35.65L5 20l-.65-1.35L3 18l1.35-.65L5 16z" fill="currentColor" stroke="none"></path>
+          </svg>
+          <span class="fab-admin-guide-dot" aria-hidden="true"></span>
         </button>
 
         <div id="adminGuideModal" class="concierge-modal hidden" onclick="closeAdminGuideIfBackdrop(event)">

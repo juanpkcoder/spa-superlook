@@ -2810,11 +2810,16 @@ apiRoutes.get('/admin/gastos', async (c) => {
     return c.json({ ok: false, error: 'No autorizado.' }, 401);
   }
 
-  const gastos = await listExpenses(c.env);
-  return c.json({
-    ok: true,
-    gastos,
-  });
+  try {
+    const gastos = await listExpenses(c.env);
+    return c.json({
+      ok: true,
+      gastos,
+    });
+  } catch (err) {
+    console.error('[Gastos] Error listando gastos:', err);
+    return c.json({ ok: false, error: 'No se pudieron cargar los gastos en este momento.' }, 500);
+  }
 });
 
 /**
@@ -2832,7 +2837,7 @@ apiRoutes.post('/admin/gastos', async (c) => {
     fecha_ymd?: string;
     categoria?: string;
     concepto?: string;
-    monto_cop?: number;
+    monto_cop?: number | string;
     metodo_pago?: string;
     nota?: string;
   };
@@ -2842,19 +2847,30 @@ apiRoutes.post('/admin/gastos', async (c) => {
     return c.json({ ok: false, error: 'Cuerpo JSON inválido' }, 400);
   }
 
-  const result = await createExpense(c.env, body);
-  if (!result.ok || !result.gasto) {
-    return c.json({ ok: false, error: result.error || 'No se pudo registrar el gasto.' }, 400);
-  }
+  try {
+    const result = await createExpense(c.env, body);
+    if (!result.ok || !result.gasto) {
+      return c.json({ ok: false, error: result.error || 'No se pudo registrar el gasto.' }, 400);
+    }
 
-  return c.json(
-    {
-      ok: true,
-      gasto: result.gasto,
-      mensaje: `Gasto ${result.gasto.id} registrado (${formatCOP(result.gasto.monto_cop)}).`,
-    },
-    201
-  );
+    return c.json(
+      {
+        ok: true,
+        gasto: result.gasto,
+        mensaje: `Gasto ${result.gasto.id} registrado (${formatCOP(result.gasto.monto_cop)}).`,
+      },
+      201
+    );
+  } catch (err) {
+    console.error('[Gastos] Error guardando gasto:', err);
+    return c.json(
+      {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Error interno guardando el gasto.',
+      },
+      500
+    );
+  }
 });
 
 /**
@@ -2868,14 +2884,19 @@ apiRoutes.delete('/admin/gastos/:id', async (c) => {
   }
 
   const id = c.req.param('id');
-  const res = await deleteExpense(c.env, id);
-  if (!res.ok) {
-    return c.json({ ok: false, error: res.error || 'No se pudo eliminar el gasto.' }, 404);
-  }
+  try {
+    const res = await deleteExpense(c.env, id);
+    if (!res.ok) {
+      return c.json({ ok: false, error: res.error || 'No se pudo eliminar el gasto.' }, 404);
+    }
 
-  return c.json({
-    ok: true,
-    id,
-    deleted: true,
-  });
+    return c.json({
+      ok: true,
+      id,
+      deleted: true,
+    });
+  } catch (err) {
+    console.error('[Gastos] Error eliminando gasto:', err);
+    return c.json({ ok: false, error: 'Error interno eliminando el gasto.' }, 500);
+  }
 });

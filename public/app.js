@@ -40,6 +40,19 @@ function getAdminAuthHeaders(extraHeaders = {}) {
   return { ...extraHeaders };
 }
 
+function parseCopAmountInput(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : NaN;
+  const str = String(raw ?? '').trim();
+  if (!str) return NaN;
+  const cleaned = str.replace(/[^\d.,-]/g, '');
+  if (!cleaned) return NaN;
+  // Formato colombiano con separadores de miles (ej: 45.000, 1.250.000, 45,000)
+  if (/^\d{1,3}([.,]\d{3})+$/.test(cleaned)) {
+    return Number(cleaned.replace(/[.,]/g, ''));
+  }
+  return Number(cleaned.replace(/,/g, ''));
+}
+
 function parseHhmmToMinLocal(hhmm, fallbackMin) {
   const m = String(hhmm || '').trim().match(/^(\d{1,2}):(\d{2})$/);
   if (!m) return fallbackMin;
@@ -952,15 +965,26 @@ async function checkAndLoadAdminPanel() {
 
 function startAdminChatPolling() {
   stopAdminChatPolling();
+  let tick = 0;
   state.chatPollingTimer = setInterval(() => {
-    if (document.hidden) return;
+    tick += 1;
+    if (document.hidden || !state.adminToken) return;
     const adminVisible = !document.getElementById('viewAdmin')?.classList.contains('hidden');
+    if (!adminVisible) return;
     const activeEl = document.activeElement;
-    const isTypingReply = activeEl && activeEl.id && activeEl.id.startsWith('replyInput_');
-    if (state.adminToken && adminVisible && !isTypingReply) {
+    const isTypingInForm =
+      activeEl &&
+      (activeEl.tagName === 'INPUT' ||
+        activeEl.tagName === 'TEXTAREA' ||
+        activeEl.tagName === 'SELECT');
+    if (isTypingInForm) return;
+    const isOnChatsTab =
+      state.adminActiveSection === 'chats' || state.adminActiveSection === 'all';
+    // En Chats refresca cada 10s; en otras pestañas cada 30s para ahorrar recursos
+    if (isOnChatsTab || tick % 3 === 0) {
       loadAdminChats();
     }
-  }, 8000);
+  }, 10000);
 }
 
 function stopAdminChatPolling() {
@@ -1236,10 +1260,8 @@ async function handleAdminNotionConnect(event) {
       `${API_BASE}/api/admin/notion/connect`,
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${state.adminToken}`,
-        },
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ token, database_input }),
       },
       18000
@@ -1278,7 +1300,8 @@ async function handleAdminNotionDisconnect() {
       `${API_BASE}/api/admin/notion/connect`,
       {
         method: 'DELETE',
-        headers: { Authorization: `Bearer ${state.adminToken}` },
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders(),
       },
       8000
     );
@@ -1318,7 +1341,8 @@ async function handleAdminNotionSync() {
       `${API_BASE}/api/admin/notion/sync`,
       {
         method: 'POST',
-        headers: { Authorization: `Bearer ${state.adminToken}` },
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders(),
       },
       18000
     );
@@ -1422,10 +1446,8 @@ async function handleAdminCashDecision(citaId, decision) {
   try {
     const { res, data } = await fetchJsonSafe(endpoint, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${state.adminToken}`,
-      },
+      credentials: 'same-origin',
+      headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(decision === 'RECHAZAR' ? { motivo } : {}),
     });
     if (!res.ok || !data.ok) {
@@ -1449,7 +1471,8 @@ async function loadAdminQuotes() {
   if (!state.adminToken) return;
   try {
     const res = await fetch(`${API_BASE}/api/admin/cotizaciones`, {
-      headers: { Authorization: `Bearer ${state.adminToken}` },
+      credentials: 'same-origin',
+        headers: getAdminAuthHeaders(),
     });
     if (!res.ok) return;
     const data = await res.json();
@@ -1596,10 +1619,8 @@ async function handleResolveQuote(code, action) {
   try {
     const res = await fetch(`${API_BASE}/api/admin/cotizaciones/${encodeURIComponent(code)}/resolver`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${state.adminToken}`,
-      },
+      credentials: 'same-origin',
+      headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         action,
         precio_aprobado_cop: action === 'RECHAZAR' ? undefined : precio,
@@ -1628,7 +1649,8 @@ async function loadAdminChats(forceRender = false) {
   if (!state.adminToken) return;
   try {
     const res = await fetch(`${API_BASE}/api/admin/chats`, {
-      headers: { Authorization: `Bearer ${state.adminToken}` },
+      credentials: 'same-origin',
+        headers: getAdminAuthHeaders(),
     });
     if (!res.ok) return;
     const data = await res.json();
@@ -1772,10 +1794,8 @@ async function sendAdminChatReply(event, telefono) {
   try {
     const res = await fetch(`${API_BASE}/api/admin/chats/${encodeURIComponent(telefono)}/responder`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${state.adminToken}`,
-      },
+      credentials: 'same-origin',
+      headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ message }),
     });
     const data = await res.json();
@@ -1795,10 +1815,8 @@ async function toggleChatBotMode(telefono, pauseBot) {
   try {
     const res = await fetch(`${API_BASE}/api/admin/chats/${encodeURIComponent(telefono)}/bot-mode`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${state.adminToken}`,
-      },
+      credentials: 'same-origin',
+      headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ human_takeover: pauseBot }),
     });
     const data = await res.json();
@@ -2223,7 +2241,7 @@ async function handleAdminManualBooking(event) {
     rawServicioVal === 'PERSONALIZADO' || rawServicioVal === 'MANTENIMIENTO'
       ? rawServicioVal
       : Number(rawServicioVal);
-  const montoTotal = Number(document.getElementById('manMonto').value);
+  const montoTotal = parseCopAmountInput(document.getElementById('manMonto').value);
   const fecha = document.getElementById('manFecha').value;
   const hora = document.getElementById('manHora').value || '10:00';
   const metodoPago = document.getElementById('manMetodoPago').value || 'EFECTIVO';
@@ -2899,7 +2917,9 @@ function renderAdminCalendar() {
     monthExpenses += amount;
   });
 
-  const attendedDaysCount = Array.from(byDay.values()).filter((d) => d.confirmedCount > 0).length;
+  const attendedDaysCount = Array.from(byDay.entries()).filter(
+    ([ymd, d]) => d.completedCount > 0 || (d.confirmedCount > 0 && ymd <= todayYmd)
+  ).length;
   const monthNet = monthRevenue - monthExpenses;
 
   if (statsEl) {
@@ -3195,19 +3215,45 @@ function renderAdminExpenses() {
     .join('');
 }
 
+function showExpenseFormFeedback(type, message) {
+  const el = document.getElementById('gasFormFeedback');
+  if (!el) return;
+  el.className = `inline-feedback ${type === 'error' ? 'error' : 'ok'}`;
+  el.textContent = message;
+  el.classList.remove('hidden');
+  if (type === 'ok') {
+    clearTimeout(el._hideTimer);
+    el._hideTimer = setTimeout(() => {
+      el.classList.add('hidden');
+    }, 5500);
+  }
+}
+
+function refreshExpenseDependentViews() {
+  renderAdminExpenses();
+  renderAdminKpis();
+  renderAdminCalendar();
+  updateAdminSearchMatchesBar();
+}
+
 async function handleAdminExpenseSubmit(event) {
   event.preventDefault();
-  if (!state.adminToken) return;
   const btn = document.getElementById('btnSaveExpense');
   const categoria = document.getElementById('gasCategoria')?.value || 'Insumos / Productos';
   const concepto = (document.getElementById('gasConcepto')?.value || '').trim();
-  const monto_cop = Number(document.getElementById('gasMonto')?.value || 0);
+  const monto_cop = parseCopAmountInput(document.getElementById('gasMonto')?.value || '');
   const fecha_ymd = document.getElementById('gasFecha')?.value || getTodayBogotaYmd();
   const metodo_pago = document.getElementById('gasMetodoPago')?.value || 'EFECTIVO';
   const nota = (document.getElementById('gasNota')?.value || '').trim();
 
-  if (!concepto || !Number.isFinite(monto_cop) || monto_cop < 100) {
-    alert('Completa el concepto y un valor válido del gasto.');
+  if (!concepto) {
+    showExpenseFormFeedback('error', '⚠️ Escribe en qué fue el gasto (ej: Esmaltes, Tinte, Arriendo).');
+    document.getElementById('gasConcepto')?.focus();
+    return;
+  }
+  if (!Number.isFinite(monto_cop) || monto_cop < 100) {
+    showExpenseFormFeedback('error', '⚠️ Ingresa un valor válido en pesos colombianos (mínimo $100, ej: 45000 o 45.000).');
+    document.getElementById('gasMonto')?.focus();
     return;
   }
 
@@ -3223,22 +3269,38 @@ async function handleAdminExpenseSubmit(event) {
         method: 'POST',
         credentials: 'same-origin',
         headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ categoria, concepto, monto_cop, fecha_ymd, metodo_pago, nota }),
+        body: JSON.stringify({ categoria, concepto, monto_cop: Math.round(monto_cop), fecha_ymd, metodo_pago, nota }),
       },
       10000
     );
+    if (res.status === 401) {
+      showExpenseFormFeedback('error', '⚠️ Tu sesión expiró. Vuelve a iniciar sesión para guardar el gasto.');
+      handleAdminLogout();
+      return;
+    }
     if (!res.ok || !data.ok) {
       throw new Error(data.error || 'No se pudo guardar el gasto.');
     }
 
+    if (data.gasto) {
+      state.adminExpenses = [
+        data.gasto,
+        ...(state.adminExpenses || []).filter((g) => g.id !== data.gasto.id),
+      ].sort((a, b) => {
+        if (a.fecha_ymd !== b.fecha_ymd) return b.fecha_ymd.localeCompare(a.fecha_ymd);
+        return String(b.created_at || '').localeCompare(String(a.created_at || ''));
+      });
+    }
+
     document.getElementById('adminExpenseForm')?.reset();
-    document.getElementById('gasFecha').value = fecha_ymd;
+    const fechaInput = document.getElementById('gasFecha');
+    if (fechaInput) fechaInput.value = fecha_ymd;
     selectExpenseCategory(categoria);
     selectExpensePaymentMethod(metodo_pago);
-    alert(`✅ ${data.mensaje || 'Gasto registrado correctamente en tu Control de Caja.'}`);
-    await loadAdminData();
+    refreshExpenseDependentViews();
+    showExpenseFormFeedback('ok', `✅ ${data.mensaje || 'Gasto registrado correctamente en tu Control de Caja.'}`);
   } catch (err) {
-    alert(`Error: ${err.message}`);
+    showExpenseFormFeedback('error', `❌ Error: ${err.message}`);
   } finally {
     if (btn) {
       btn.disabled = false;
@@ -3261,10 +3323,16 @@ async function handleDeleteAdminExpense(expenseId) {
       },
       9000
     );
+    if (res.status === 401) {
+      handleAdminLogout();
+      return;
+    }
     if (!res.ok || !data.ok) {
       throw new Error(data.error || 'No se pudo eliminar el gasto.');
     }
-    await loadAdminData();
+    state.adminExpenses = (state.adminExpenses || []).filter((g) => g.id !== expenseId);
+    refreshExpenseDependentViews();
+    showExpenseFormFeedback('ok', `🗑️ Gasto ${expenseId} eliminado y Caja Neta actualizada.`);
   } catch (err) {
     alert(`Error: ${err.message}`);
   }
@@ -3272,6 +3340,9 @@ async function handleDeleteAdminExpense(expenseId) {
 
 function switchAdminSection(section) {
   state.adminActiveSection = section || 'inicio';
+  if (state.adminActiveSection === 'gastos') {
+    initExpenseFormDefaults();
+  }
   document.querySelectorAll('.admin-subtab').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.section === state.adminActiveSection);
   });
@@ -3664,10 +3735,8 @@ async function handleAdminCancelCita(citaId, reembolso80) {
   try {
     const res = await fetch(`${API_BASE}/api/citas/${encodeURIComponent(citaId)}/cancelar`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${state.adminToken}`,
-      },
+      credentials: 'same-origin',
+      headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
     });
     const data = await res.json();
     if (!res.ok || !data.ok) {
@@ -3691,10 +3760,8 @@ async function handleAdminMarkRefunded(citaId, reembolso80) {
   try {
     const res = await fetch(`${API_BASE}/api/citas/${encodeURIComponent(citaId)}/reembolsar`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${state.adminToken}`,
-      },
+      credentials: 'same-origin',
+      headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
     });
     const data = await res.json();
     if (!res.ok || !data.ok) {
@@ -3786,9 +3853,14 @@ async function handleSaveService(event) {
     nombre: document.getElementById('srvNombre').value.trim(),
     descripcion: document.getElementById('srvDescripcion').value.trim(),
     duracion_minutos: Number(document.getElementById('srvDuracion').value),
-    precio_cop: Number(document.getElementById('srvPrecio').value),
+    precio_cop: Math.round(parseCopAmountInput(document.getElementById('srvPrecio').value)),
     activo: 1,
   };
+  if (!Number.isFinite(payload.precio_cop) || payload.precio_cop < 1000) {
+    alert('Ingresa un precio válido en pesos colombianos (mínimo $1.000 COP).');
+    document.getElementById('srvPrecio')?.focus();
+    return;
+  }
 
   const url = editId
     ? `${API_BASE}/api/servicios/${encodeURIComponent(editId)}`
@@ -3798,10 +3870,8 @@ async function handleSaveService(event) {
   try {
     const res = await fetch(url, {
       method,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${state.adminToken}`,
-      },
+      credentials: 'same-origin',
+      headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
     });
     const data = await res.json();
@@ -3820,10 +3890,8 @@ async function toggleServiceActive(id, nuevoActivo) {
   try {
     const res = await fetch(`${API_BASE}/api/servicios/${encodeURIComponent(id)}`, {
       method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${state.adminToken}`,
-      },
+      credentials: 'same-origin',
+      headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ activo: nuevoActivo }),
     });
     const data = await res.json();
@@ -3931,10 +3999,8 @@ async function handleOcrPhotosSelected(event) {
         `${API_BASE}/api/admin/agenda-ocr`,
         {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${state.adminToken}`,
-          },
+          credentials: 'same-origin',
+          headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
             image_base64: compressed.base64,
             mime_type: compressed.mimeType,
@@ -4196,10 +4262,8 @@ async function handleOcrBulkImport() {
         `${API_BASE}/api/admin/citas/importar-lote`,
         {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${state.adminToken}`,
-          },
+          credentials: 'same-origin',
+          headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ citas: slice }),
         },
         30000

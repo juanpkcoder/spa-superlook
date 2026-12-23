@@ -1982,8 +1982,69 @@ label {
 }
 
 .fab-admin-guide {
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   background: linear-gradient(135deg, #9e3363 0%, #2478a6 100%);
-  bottom: 1.15rem;
+  color: #ffffff;
+  right: 1rem;
+  bottom: 1rem;
+  opacity: 0.88;
+  box-shadow: 0 8px 20px -4px rgba(158, 51, 99, 0.45);
+  border: 2px solid rgba(255, 255, 255, 0.82);
+}
+
+.fab-admin-guide:hover,
+.fab-admin-guide:focus-visible {
+  opacity: 1;
+  transform: translateY(-2px) scale(1.06);
+  box-shadow: 0 12px 26px -4px rgba(158, 51, 99, 0.58);
+}
+
+.fab-admin-guide svg {
+  width: 22px;
+  height: 22px;
+  display: block;
+}
+
+.fab-admin-guide-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #4ade80;
+  border: 1.5px solid #ffffff;
+}
+
+body[data-page="admin"] #adminDashboard {
+  padding-bottom: 4.25rem;
+}
+
+.inline-feedback {
+  margin-top: 0.6rem;
+  padding: 0.55rem 0.78rem;
+  border-radius: 10px;
+  font-size: 0.84rem;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.inline-feedback.ok {
+  background: #edf9f1;
+  color: #137333;
+  border: 1px solid #b7e1c4;
+}
+
+.inline-feedback.error {
+  background: #fff1f2;
+  color: #b42318;
+  border: 1px solid #fecdd3;
 }
 
 .admin-guide-sheet {
@@ -2008,8 +2069,17 @@ label {
   }
 
   body[data-page="admin"] .fab-admin-guide {
-    bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
-    right: 0.85rem;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    bottom: calc(0.85rem + env(safe-area-inset-bottom, 0px));
+    right: 0.8rem;
+    opacity: 0.85;
+  }
+
+  body[data-page="admin"] .fab-admin-guide svg {
+    width: 20px;
+    height: 20px;
   }
 }
 
