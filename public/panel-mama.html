@@ -88,6 +88,7 @@
             </p>
           </div>
           <div class="toolbar-actions">
+            <button type="button" class="btn btn-secondary" onclick="openAdminGuideModal()">💡 Ayuda / Bot Guía</button>
             <button type="button" id="btnSendAdminWppGuide" class="btn btn-success" onclick="handleSendAdminWhatsAppGuide()">📲 Enviar Guía a mi WhatsApp</button>
             <button type="button" id="btnSyncNotion" class="btn btn-primary" onclick="handleAdminNotionSync()">🗓️ Sincronizar Notion</button>
             <button type="button" class="btn btn-secondary" onclick="loadAdminData()">🔄 Actualizar</button>
@@ -359,15 +360,16 @@
           <div class="card-header">
             <div>
               <h3>🌅 Turnos y Tickets Organizados por Jornada</h3>
-              <p class="card-subtitle">Visualiza tus citas del día o todas las reservas agrupadas por turno</p>
+              <p class="card-subtitle">Visualiza tus turnos activos, marca <strong>✅ Completar</strong> para limpiarlos de Notion Calendar y controla el límite horario nocturno</p>
             </div>
             <div class="admin-filters-bar">
               <input type="date" id="adminFilterFecha" class="form-control select-sm" onchange="renderAdminTurnosPorJornada()" title="Filtrar por fecha específica (vacío = todas)" />
               <button type="button" class="btn btn-secondary btn-sm" onclick="clearAdminDateFilter()">Ver Todas</button>
               <select id="adminFilterEstado" class="form-control select-sm" onchange="renderAdminTurnosPorJornada(); renderAdminCitas();">
-                <option value="TODOS">Todos los estados</option>
+                <option value="TODOS">Todos los estados activos</option>
                 <option value="PENDIENTE_APROBACION">💵 Por Aprobar (Efectivo)</option>
-                <option value="CONFIRMADA">✅ Confirmadas</option>
+                <option value="CONFIRMADA">✅ Confirmadas (Por atender)</option>
+                <option value="COMPLETADA">🏁 Completadas (Historial)</option>
                 <option value="PENDIENTE_PAGO">⏳ Pendientes de Pago Online</option>
                 <option value="REEMBOLSO_MANUAL_PENDIENTE">⚠️ Reembolso 80% Pendiente</option>
                 <option value="REEMBOLSADA">🔄 Reembolsadas (80%)</option>
@@ -382,6 +384,43 @@
               </select>
             </div>
           </div>
+
+          <!-- Control de Horario de Atención y Límite Nocturno -->
+          <form id="adminScheduleForm" class="schedule-limit-box" onsubmit="handleSaveScheduleConfig(event)">
+            <div class="schedule-limit-header">
+              <div>
+                <strong>⏰ Horario de Atención y Límite Nocturno de Agendamiento</strong>
+                <div id="schedStatusMsg" style="font-size:0.76rem; color:var(--neutral-500); margin-top:0.15rem;">
+                  Las clientas solo ven y pueden agendar horas dentro de este rango (sin citas muy tarde en la noche).
+                </div>
+              </div>
+              <div class="quick-tag-pills" aria-label="Atajos de límite nocturno">
+                <button type="button" class="quick-tag-pill" onclick="applySchedulePreset('08:00', '16:00', '17:00')">Última cita 4:00 PM</button>
+                <button type="button" class="quick-tag-pill" onclick="applySchedulePreset('08:00', '16:30', '17:30')">Última cita 4:30 PM</button>
+                <button type="button" class="quick-tag-pill" onclick="applySchedulePreset('08:00', '17:00', '18:00')">Última cita 5:00 PM</button>
+                <button type="button" class="quick-tag-pill" onclick="applySchedulePreset('08:00', '17:30', '18:30')">Última cita 5:30 PM</button>
+              </div>
+            </div>
+            <div class="schedule-limit-grid">
+              <div class="form-group" style="margin-bottom:0;">
+                <label for="schedOpen">Hora de apertura</label>
+                <input type="time" id="schedOpen" class="form-control" value="08:00" required />
+              </div>
+              <div class="form-group" style="margin-bottom:0;">
+                <label for="schedLastStart">Última hora para iniciar cita (Límite nocturno)</label>
+                <input type="time" id="schedLastStart" class="form-control" value="17:00" required />
+              </div>
+              <div class="form-group" style="margin-bottom:0;">
+                <label for="schedClose">Hora máxima de cierre</label>
+                <input type="time" id="schedClose" class="form-control" value="18:00" required />
+              </div>
+              <div class="form-group" style="margin-bottom:0; display:flex; align-items:flex-end;">
+                <button type="submit" id="btnSaveScheduleConfig" class="btn btn-primary btn-block">
+                  💾 Guardar Límite
+                </button>
+              </div>
+            </div>
+          </form>
 
           <div id="adminShiftsBoard" class="shifts-board"></div>
         </div>
@@ -457,6 +496,60 @@
             </form>
 
             <div id="adminServicesList" class="admin-list"></div>
+          </div>
+        </div>
+
+        <!-- Botón Flotante y Modal del Bot Guía Interno Inteligente para Mamá -->
+        <button
+          type="button"
+          id="fabAdminGuideBtn"
+          class="fab-concierge fab-admin-guide"
+          onclick="openAdminGuideModal()"
+          aria-label="Abrir Bot Guía para Mamá"
+        >
+          💡 ¿Ayuda, Mamá? · Bot Guía IA
+        </button>
+
+        <div id="adminGuideModal" class="concierge-modal hidden" onclick="closeAdminGuideIfBackdrop(event)">
+          <div class="concierge-sheet admin-guide-sheet" role="dialog" aria-modal="true" aria-labelledby="adminGuideTitle">
+            <div class="concierge-header">
+              <div>
+                <h3 id="adminGuideTitle" style="margin:0; font-size:1.08rem; color:var(--pink-700);">
+                  💡 Bot Guía Inteligente · Ayuda para Mamá
+                </h3>
+                <div style="font-size:0.76rem; color:var(--neutral-500);">
+                  Pregúntame cualquier duda en tus palabras y te explico paso a paso 🌸
+                </div>
+              </div>
+              <button type="button" class="concierge-close" onclick="closeAdminGuideModal()" aria-label="Cerrar">✕</button>
+            </div>
+
+            <div class="quick-tag-pills admin-guide-chips" aria-label="Preguntas rápidas de ayuda">
+              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Cómo completo un turno y qué pasa en Notion?')">✅ ¿Cómo completo un turno?</button>
+              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Cómo reviso o arreglo la conexión con Notion Calendar?')">🗓️ Ayuda con Notion</button>
+              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Cómo pongo el límite de horario para que no agenden tan noche?')">⏰ Límite de horario</button>
+              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Qué turnos y pendientes tengo hoy en mi negocio?')">📋 ¿Qué tengo hoy?</button>
+              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Cómo cotizo y agendo un Mantenimiento?')">🛠️ Mantenimientos</button>
+              <button type="button" class="quick-tag-pill" onclick="askAdminGuideQuick('¿Qué comandos puedo escribirle al bot desde mi WhatsApp?')">📱 Comandos WhatsApp</button>
+            </div>
+
+            <div id="adminGuideMessages" class="web-chat-messages admin-guide-messages">
+              <div class="chat-bubble chat-bubble-bot">
+                ¡Hola Mamá! 💖🌸 Soy tu <strong>Bot Guía personal</strong> dentro del panel. Si algún botón te confunde o quieres aprender a hacer algo (completar turnos, sincronizar Notion, cambiar el horario límite, aprobar efectivo o cotizar mantenimientos), toca una pregunta arriba o escríbeme aquí abajo y te explico facilito paso a paso.
+              </div>
+            </div>
+
+            <form id="adminGuideForm" class="web-chat-input-row" onsubmit="handleAdminGuideSubmit(event)">
+              <input
+                type="text"
+                id="inputAdminGuideMsg"
+                class="form-control"
+                placeholder="Pregúntame lo que necesites (ej: ¿Cómo cancelo una cita?)..."
+                autocomplete="off"
+                required
+              />
+              <button type="submit" id="btnSendAdminGuide" class="btn btn-primary btn-sm">Enviar</button>
+            </form>
           </div>
         </div>
       </div>

@@ -2,8 +2,10 @@ import { Hono, Context } from 'hono';
 import {
   CASH_APPROVAL_HOLD_MINUTES,
   CitaConServicioRow,
+  COMPLETED_TX_MARKER,
   Env,
   formatCOP,
+  isCompletedCita,
   isMaintenanceService,
   isPendingCashApprovalCita,
   MODALIDAD_ATENCION_RESERVA,
@@ -19,6 +21,7 @@ import { createBoldPaymentLink } from '../services/bold';
 import { notifyAdminPhonesText, sendWhatsAppText } from '../services/whatsapp';
 import {
   ChatTurn,
+  handleAdminGuideChatMessage,
   handleWebChatMessage,
   parseChatSession,
 } from '../services/gemini-bot';
@@ -35,6 +38,9 @@ import {
   findBookingConflict,
   formatBogotaDateTimeReadable,
   getTodayBogotaYmd,
+  isWithinScheduleHours,
+  readScheduleConfig,
+  saveScheduleConfig,
 } from '../services/availability';
 import {
   createCashApprovalRequest,
@@ -43,6 +49,7 @@ import {
   sendAdminFixedGuideToWhatsApp,
 } from '../services/cash-requests';
 import {
+  archiveCitaFromNotion,
   clearNotionConfigInDb,
   ensureNotionDatabaseSchema,
   extractNotionDatabaseId,
@@ -439,20 +446,23 @@ apiRoutes.get('/disponibilidad', async (c) => {
     450
   ).catch(() => {});
 
-  const [bloquesOcupados, srv] = await Promise.all([
+  const [bloquesOcupados, srv, scheduleCfg] = await Promise.all([
     fetchBusyBlocksForDate(c.env.DB, fecha),
     servicioIdParam
       ? c.env.DB.prepare('SELECT duracion_minutos FROM servicios WHERE id = ?1 AND activo = 1')
           .bind(Number(servicioIdParam))
           .first<Pick<ServicioRow, 'duracion_minutos'>>()
       : Promise.resolve(null),
+    readScheduleConfig(c.env.DB),
   ]);
 
   const duracionMinutos = srv?.duracion_minutos || 60;
   const horariosDisponibles = computeAvailableSlotsFromBusy(
     fecha,
     duracionMinutos,
-    bloquesOcupados
+    bloquesOcupados,
+    Date.now(),
+    scheduleCfg
   );
 
   // Exponer únicamente intervalos ocupados sin datos personales para permitir cálculo instantáneo en frontend
@@ -467,6 +477,11 @@ apiRoutes.get('/disponibilidad', async (c) => {
     modalidad: MODALIDAD_ATENCION_RESERVA,
     fecha,
     duracion_minutos: duracionMinutos,
+    horario_config: {
+      open_hhmm: scheduleCfg.open_hhmm,
+      last_start_hhmm: scheduleCfg.last_start_hhmm,
+      close_hhmm: scheduleCfg.close_hhmm,
+    },
     ventana_bloqueo_pendiente_minutos: ONLINE_PAYMENT_HOLD_MINUTES,
     ventana_bloqueo_efectivo_minutos: CASH_APPROVAL_HOLD_MINUTES,
     bloques_ocupados: busyClean,
@@ -554,6 +569,25 @@ apiRoutes.post('/reservas', async (c) => {
   const fechaHoraInicio = startDate.toISOString();
   const fechaHoraFin = endDate.toISOString();
 
+  // Respetar el horario de apertura, límite nocturno y cierre configurado por Mamá
+  const scheduleCfg = await readScheduleConfig(c.env.DB);
+  const scheduleCheck = isWithinScheduleHours(
+    fechaHoraInicio,
+    servicio.duracion_minutos,
+    scheduleCfg
+  );
+  if (!scheduleCheck.allowed) {
+    return c.json(
+      {
+        ok: false,
+        error:
+          scheduleCheck.reason ||
+          `El horario seleccionado supera el límite disponible (${scheduleCfg.open_hhmm} - ${scheduleCfg.last_start_hhmm}).`,
+      },
+      400
+    );
+  }
+
   // Verificar solapamiento de horarios contra citas confirmadas, pagos en curso (20m) y efectivo por aprobar (2h)
   const conflicto = await findBookingConflict(c.env.DB, fechaHoraInicio, fechaHoraFin);
 
@@ -595,7 +629,7 @@ apiRoutes.post('/reservas', async (c) => {
         citaManageUrl: cashReq.citaManageUrl,
         decisionUrl: cashReq.decisionUrl,
       }),
-      3000
+      4200
     );
 
     return c.json(
@@ -752,9 +786,9 @@ apiRoutes.post('/reservas', async (c) => {
     c,
     Promise.allSettled([
       sendWhatsAppText(c.env, clienteTelefono, pendingMsg),
-      syncCitaToNotion(c.env, citaNotionObj, 'Web'),
+      syncCitaToNotion(c.env, citaNotionObj, 'Web', undefined, { isNew: true }),
     ]),
-    1200
+    4200
   );
 
   return c.json(
@@ -1013,6 +1047,7 @@ apiRoutes.get('/citas/:id', async (c) => {
       ...cita,
       estado: esSolicitudEfectivo ? 'PENDIENTE_APROBACION' : cita.estado,
       es_solicitud_efectivo: esSolicitudEfectivo,
+      completada: isCompletedCita(cita),
       monto_retencion_20: montoRetencion20,
       monto_reembolso_80: montoReembolso80,
     },
@@ -1193,6 +1228,7 @@ apiRoutes.get('/citas', async (c) => {
         ...cita,
         estado: esSolicitudEfectivo ? 'PENDIENTE_APROBACION' : cita.estado,
         es_solicitud_efectivo: esSolicitudEfectivo,
+        completada: isCompletedCita(cita),
         monto_retencion_20: cita.monto_total - cita.monto_reembolso_80,
         client_manage_url: url,
       };
@@ -1387,9 +1423,25 @@ apiRoutes.post('/admin/citas', async (c) => {
     created_at: createdAt,
   };
 
-  const manualTasks: Array<Promise<unknown>> = [
-    syncCitaToNotion(c.env, citaNotionManual, 'Panel Mamá', notasCombinadas || undefined),
-  ];
+  let notionSyncRes: { ok: boolean; pageId?: string; skipped?: boolean; error?: string } = {
+    ok: false,
+    skipped: true,
+  };
+  const notionTask = syncCitaToNotion(
+    c.env,
+    citaNotionManual,
+    'Panel Mamá',
+    notasCombinadas || undefined,
+    { isNew: true }
+  )
+    .then((r) => {
+      notionSyncRes = r;
+    })
+    .catch((err) => {
+      notionSyncRes = { ok: false, error: err instanceof Error ? err.message : 'Error en Notion' };
+    });
+
+  const manualTasks: Array<Promise<unknown>> = [notionTask];
 
   if (body.notificar_whatsapp && clienteTelefono !== '0000000000') {
     const labelMetodo =
@@ -1413,7 +1465,7 @@ apiRoutes.post('/admin/citas', async (c) => {
     manualTasks.push(sendWhatsAppText(c.env, clienteTelefono, msg));
   }
 
-  await runWaitUntilOrAwait(c, Promise.allSettled(manualTasks), 2500);
+  await runWaitUntilOrAwait(c, Promise.allSettled(manualTasks), 4500);
 
   return c.json(
     {
@@ -1425,6 +1477,9 @@ apiRoutes.post('/admin/citas', async (c) => {
       monto_reembolso_80: montoReembolso80,
       wompi_reference: wompiReference,
       client_manage_url: citaManageUrl,
+      notion_synced: Boolean(notionSyncRes.ok),
+      notion_skipped: Boolean(notionSyncRes.skipped),
+      notion_error: notionSyncRes.error || null,
     },
     201
   );
@@ -1620,6 +1675,78 @@ apiRoutes.post('/citas/:id/reembolsar', async (c) => {
     cita_id: citaId,
     nuevo_estado: 'REEMBOLSADA',
     monto_reembolso_80: cita.monto_reembolso_80,
+  });
+});
+
+/**
+ * POST /api/citas/:id/completar
+ * PROTEGIDO (Solo Admin): Marca una cita como COMPLETADA (manteniendo estado CONFIRMADA
+ * en BD para preservar ingresos y compatibilidad con CHECK constraint, más marcador COMPLETADA)
+ * y la archiva/limpia automáticamente de Notion Calendar para que quede únicamente como registro histórico.
+ */
+apiRoutes.post('/citas/:id/completar', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  const citaId = c.req.param('id');
+  const cita = await c.env.DB.prepare(
+    `SELECT c.*, s.nombre AS servicio_nombre
+     FROM citas c
+     LEFT JOIN servicios s ON s.id = c.servicio_id
+     WHERE c.id = ?1`
+  )
+    .bind(citaId)
+    .first<CitaConServicioRow>();
+
+  if (!cita) {
+    return c.json({ ok: false, error: 'Cita no encontrada.' }, 404);
+  }
+
+  if (
+    cita.estado === 'CANCELADA' ||
+    cita.estado === 'RECHAZADA' ||
+    cita.estado === 'REEMBOLSADA' ||
+    cita.estado === 'REEMBOLSO_MANUAL_PENDIENTE'
+  ) {
+    return c.json(
+      { ok: false, error: `No se puede completar una cita en estado ${cita.estado}.` },
+      400
+    );
+  }
+
+  const alreadyCompleted = isCompletedCita(cita);
+  if (!alreadyCompleted) {
+    const prevTx = (cita.wompi_transaction_id || '').trim();
+    const nextTx = prevTx
+      ? `${prevTx} · ${COMPLETED_TX_MARKER}`
+      : COMPLETED_TX_MARKER;
+
+    await c.env.DB.prepare(
+      `UPDATE citas
+       SET estado = 'CONFIRMADA',
+           wompi_transaction_id = ?1
+       WHERE id = ?2`
+    )
+      .bind(nextTx, citaId)
+      .run();
+  }
+
+  const notionArchiveRes = await archiveCitaFromNotion(c.env, citaId);
+
+  return c.json({
+    ok: true,
+    cita_id: citaId,
+    estado: 'CONFIRMADA',
+    completada: true,
+    already_completed: alreadyCompleted,
+    notion_archived: notionArchiveRes.archived,
+    notion_skipped: Boolean(notionArchiveRes.skipped),
+    notion_error: notionArchiveRes.error || null,
+    mensaje: notionArchiveRes.archived
+      ? 'Turno completado, limpiado de Notion Calendar y guardado en tu historial.'
+      : 'Turno completado y guardado en tu historial.',
   });
 });
 
@@ -2442,7 +2569,8 @@ apiRoutes.post('/admin/citas/importar-lote', async (c) => {
           created_at: createdAt,
         },
         'Panel Mamá',
-        notas || undefined
+        notas || undefined,
+        { isNew: true }
       );
 
       if (notionRes.ok) {
@@ -2502,5 +2630,112 @@ apiRoutes.post('/admin/whatsapp/enviar-guia', async (c) => {
     whatsapp_bot_link: result.whatsapp_bot_link,
     message_preview: result.message_preview,
     mensaje: `Guía fija del Bot enviada por WhatsApp a ${result.phones_sent.map((p) => `+${p}`).join(', ')}.`,
+  });
+});
+
+// ============================================================================
+// 9. CONFIGURACIÓN DE HORARIO Y LÍMITE NOCTURNO DE AGENDAMIENTO (PANEL MAMÁ)
+// ============================================================================
+
+/**
+ * GET /api/admin/horario
+ * PROTEGIDO (Solo Admin): Consulta el horario configurado (apertura, última hora de agendamiento, cierre).
+ */
+apiRoutes.get('/admin/horario', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  const config = await readScheduleConfig(c.env.DB);
+  return c.json({
+    ok: true,
+    horario: {
+      open_hhmm: config.open_hhmm,
+      last_start_hhmm: config.last_start_hhmm,
+      close_hhmm: config.close_hhmm,
+      updated_at: config.updated_at || null,
+    },
+  });
+});
+
+/**
+ * PUT /api/admin/horario
+ * PROTEGIDO (Solo Admin): Actualiza la hora de apertura, la hora límite nocturna de agendamiento
+ * y la hora máxima de cierre. Aplica de inmediato en la web y en el Bot de WhatsApp.
+ */
+apiRoutes.put('/admin/horario', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  let body: { open_hhmm?: string; last_start_hhmm?: string; close_hhmm?: string };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ ok: false, error: 'Cuerpo JSON inválido' }, 400);
+  }
+
+  const saved = await saveScheduleConfig(c.env.DB, body);
+  if (!saved.ok || !saved.config) {
+    return c.json({ ok: false, error: saved.error || 'No se pudo guardar el horario.' }, 400);
+  }
+
+  return c.json({
+    ok: true,
+    horario: {
+      open_hhmm: saved.config.open_hhmm,
+      last_start_hhmm: saved.config.last_start_hhmm,
+      close_hhmm: saved.config.close_hhmm,
+      updated_at: saved.config.updated_at || null,
+    },
+    mensaje: `Horario actualizado: apertura ${saved.config.open_hhmm}, última cita permitida ${saved.config.last_start_hhmm}, cierre ${saved.config.close_hhmm}.`,
+  });
+});
+
+// ============================================================================
+// 10. BOT GUÍA INTERNO INTELIGENTE PARA MAMÁ (/panel-mama)
+// ============================================================================
+
+/**
+ * POST /api/admin/asistente-mama
+ * PROTEGIDO (Solo Admin): Asistente IA privado para enseñar y guiar a Mamá paso a paso
+ * sobre cualquier herramienta del panel, Notion, horarios, turnos o comandos de WhatsApp.
+ */
+apiRoutes.post('/admin/asistente-mama', async (c) => {
+  const isAdmin = await isValidAdminRequest(c);
+  if (!isAdmin) {
+    return c.json({ ok: false, error: 'No autorizado.' }, 401);
+  }
+
+  const ip = getClientIp(c);
+  const rl = checkRateLimit(`admin-guide:${ip}`, 35, 5 * 60 * 1000);
+  if (!rl.allowed) {
+    return c.json(
+      {
+        ok: false,
+        error: `Demasiadas preguntas seguidas. Intenta de nuevo en ${rl.retryAfterSec} segundos.`,
+      },
+      429
+    );
+  }
+
+  let body: { message?: string; history?: ChatTurn[] };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ ok: false, error: 'Cuerpo JSON inválido' }, 400);
+  }
+
+  const message = String(body.message || '').trim();
+  if (!message) {
+    return c.json({ ok: false, error: 'Escribe tu pregunta para que pueda ayudarte.' }, 400);
+  }
+
+  const reply = await handleAdminGuideChatMessage(c.env, body.history || [], message);
+  return c.json({
+    ok: true,
+    reply,
   });
 });

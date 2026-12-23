@@ -49,6 +49,7 @@ export const CASH_APPROVAL_HOLD_MINUTES = 120;
 export const ONLINE_PAYMENT_HOLD_MINUTES = 20;
 export const UNPAID_AUTO_CANCEL_HOURS = 6;
 export const UNPAID_EXPIRED_TX_MARKER = 'EXPIRADA_6H_SIN_PAGO';
+export const COMPLETED_TX_MARKER = 'COMPLETADA';
 
 export function isPendingCashApprovalCita(cita: {
   estado?: string | null;
@@ -62,6 +63,17 @@ export function isPendingCashApprovalCita(cita: {
     return metodo === 'EFECTIVO_PENDIENTE' || tx === CASH_PENDING_TX_MARKER;
   }
   return false;
+}
+
+export function isCompletedCita(cita: {
+  estado?: string | null;
+  wompi_transaction_id?: string | null;
+}): boolean {
+  const estado = String(cita?.estado || '').toUpperCase();
+  if (estado === 'COMPLETADA') return true;
+  if (estado !== 'CONFIRMADA') return false;
+  const tx = String(cita?.wompi_transaction_id || '').toUpperCase();
+  return tx === COMPLETED_TX_MARKER || tx.includes(`· ${COMPLETED_TX_MARKER}`) || tx.includes(`${COMPLETED_TX_MARKER} ·`) || tx.startsWith(`${COMPLETED_TX_MARKER}:`);
 }
 
 export interface ServicioRow {

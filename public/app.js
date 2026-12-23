@@ -12,7 +12,8 @@ const state = {
   selectedFecha: '',
   selectedHora: '',
   selectedPaymentMethod: 'BOLD',
-  availabilityCache: new Map(), // fechaYmd -> { fetchedAt, busyBlocks }
+  scheduleConfig: { open_hhmm: '08:00', last_start_hhmm: '17:00', close_hhmm: '18:00' },
+  availabilityCache: new Map(), // fechaYmd -> { fetchedAt, busyBlocks, scheduleConfig }
   slotsAbortController: null,
   notionConfigured: false,
   adminToken: sessionStorage.getItem('superlook_admin_token') || '',
@@ -24,7 +25,26 @@ const state = {
   lastAdminChatsHash: '',
   chatPollingTimer: null,
   webChatHistory: [],
+  adminGuideHistory: [],
 };
+
+function getAdminAuthHeaders(extraHeaders = {}) {
+  if (state.adminToken && state.adminToken !== 'COOKIE_SESSION') {
+    return { ...extraHeaders, Authorization: `Bearer ${state.adminToken}` };
+  }
+  return { ...extraHeaders };
+}
+
+function parseHhmmToMinLocal(hhmm, fallbackMin) {
+  const m = String(hhmm || '').trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return fallbackMin;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return fallbackMin;
+  }
+  return hh * 60 + mm;
+}
 
 const AVAILABILITY_CACHE_TTL_MS = 45000;
 
@@ -470,12 +490,17 @@ function updateFinancialBreakdown() {
   if (elCash) elCash.textContent = formatCOP(precio);
 }
 
-function computeSlotsLocally(fechaYmd, duracionMinutos, busyBlocks) {
+function computeSlotsLocally(fechaYmd, duracionMinutos, busyBlocks, scheduleCfg) {
   const todayBogota = getTodayBogotaYmd();
   if (fechaYmd < todayBogota) return [];
   const safeDur = Math.max(15, Number(duracionMinutos) || 60);
   const nowMs = Date.now();
   const minStartMs = fechaYmd === todayBogota ? nowMs + 15 * 60 * 1000 : 0;
+
+  const cfg = scheduleCfg || state.scheduleConfig || {};
+  const openMin = parseHhmmToMinLocal(cfg.open_hhmm, 8 * 60);
+  const closeMin = parseHhmmToMinLocal(cfg.close_hhmm, 18 * 60);
+  const lastStartMin = Math.min(closeMin, parseHhmmToMinLocal(cfg.last_start_hhmm, 17 * 60));
 
   const intervals = (busyBlocks || [])
     .map((b) => ({
@@ -485,7 +510,7 @@ function computeSlotsLocally(fechaYmd, duracionMinutos, busyBlocks) {
     .filter((b) => Number.isFinite(b.start) && Number.isFinite(b.end));
 
   const slots = [];
-  for (let mins = 8 * 60; mins + safeDur <= 18 * 60; mins += 30) {
+  for (let mins = openMin; mins <= lastStartMin && mins + safeDur <= closeMin; mins += 30) {
     const hh = String(Math.floor(mins / 60)).padStart(2, '0');
     const mm = String(mins % 60).padStart(2, '0');
     const slotStartMs = new Date(`${fechaYmd}T${hh}:${mm}:00-05:00`).getTime();
@@ -541,7 +566,7 @@ async function loadAvailableSlots(options = {}) {
   // Caché instantánea (0 ms) al cambiar de servicio en la misma fecha
   const cached = state.availabilityCache.get(fecha);
   if (!forceRefresh && cached && Date.now() - cached.fetchedAt < AVAILABILITY_CACHE_TTL_MS) {
-    const localSlots = computeSlotsLocally(fecha, duracionMin, cached.busyBlocks);
+    const localSlots = computeSlotsLocally(fecha, duracionMin, cached.busyBlocks, cached.scheduleConfig);
     renderTimeSlots(localSlots);
     return;
   }
@@ -568,9 +593,14 @@ async function loadAvailableSlots(options = {}) {
       throw new Error(data.error || `Error consultando agenda (HTTP ${res.status})`);
     }
 
+    if (data.horario_config) {
+      state.scheduleConfig = data.horario_config;
+    }
+
     state.availabilityCache.set(fecha, {
       fetchedAt: Date.now(),
       busyBlocks: Array.isArray(data.bloques_ocupados) ? data.bloques_ocupados : [],
+      scheduleConfig: data.horario_config || state.scheduleConfig,
     });
 
     renderTimeSlots(data.horarios_disponibles || []);
@@ -1052,7 +1082,12 @@ async function loadAdminData() {
     renderAdminCitas();
     renderAdminServices();
 
-    const secondaryTasks = [loadAdminNotionStatus(), loadAdminChats(), loadAdminQuotes()];
+    const secondaryTasks = [
+      loadAdminNotionStatus(),
+      loadAdminScheduleConfig(),
+      loadAdminChats(),
+      loadAdminQuotes(),
+    ];
     if (!isAdminStandalonePage()) {
       secondaryTasks.push(loadPublicServices());
     }
@@ -1081,7 +1116,10 @@ async function loadAdminNotionStatus() {
   try {
     const { res, data } = await fetchJsonSafe(
       `${API_BASE}/api/admin/notion/status`,
-      { headers: { Authorization: `Bearer ${state.adminToken}` } },
+      {
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders(),
+      },
       7000
     );
     if (!res.ok || !data.ok) return;
@@ -1090,11 +1128,15 @@ async function loadAdminNotionStatus() {
     updateNotionButtonState();
 
     if (badge) {
-      badge.className = `status-badge ${data.connected ? 'status-CONFIRMADA' : 'status-PENDIENTE_PAGO'}`;
-      badge.textContent = data.connected ? '✅ Conectado' : '⚠️ Sin conectar';
+      badge.className = `status-badge ${data.connected ? (data.last_error ? 'status-PENDIENTE_PAGO' : 'status-CONFIRMADA') : 'status-PENDIENTE_PAGO'}`;
+      badge.textContent = data.connected
+        ? data.last_error
+          ? '⚠️ Conectado con aviso'
+          : '✅ Conectado'
+        : '⚠️ Sin conectar';
     }
     if (dotEl) {
-      dotEl.textContent = data.connected ? '✅' : '⚠️';
+      dotEl.textContent = data.connected ? (data.last_error ? '⚠️' : '✅') : '⚠️';
     }
     if (disconnectBtn) {
       disconnectBtn.classList.toggle('hidden', data.source !== 'db');
@@ -1104,11 +1146,15 @@ async function loadAdminNotionStatus() {
         const lastSyncStr = data.last_pull_at
           ? formatDateTimeLocal(new Date(data.last_pull_at).toISOString())
           : 'Aún sin sincronización manual';
+        const errHtml = data.last_error
+          ? `<div class="alert-error" style="margin-top:0.45rem; font-size:0.78rem;">⚠️ <strong>Último aviso de Notion:</strong> ${escapeHtml(data.last_error)}<br/>Revisa que la integración tenga permiso en tu base de datos (<code>••• → Connections</code>) y toca <strong>🔄 Sincronizar Agenda Ahora</strong>.</div>`
+          : '';
         summaryEl.innerHTML = `
           <div>✅ <strong>Agenda conectada a Notion</strong> (ID: <code>${escapeHtml(data.database_id_masked || 'Configurado')}</code> · Origen: ${data.source === 'db' ? 'Panel Mamá' : 'Vercel Env'})</div>
           <div style="font-size:0.78rem; color:var(--neutral-500); margin-top:0.2rem;">
-            Citas enlazadas: <strong>${Number(data.synced_count || 0)}</strong> · Última sincronización: <strong>${escapeHtml(lastSyncStr)}</strong>
+            Citas activas enlazadas: <strong>${Number(data.synced_count || 0)}</strong> · Última sincronización: <strong>${escapeHtml(lastSyncStr)}</strong>
           </div>
+          ${errHtml}
         `;
       } else {
         summaryEl.innerHTML = `
@@ -2111,7 +2157,14 @@ async function handleAdminManualBooking(event) {
       .forEach((p) => p.classList.remove('active'));
     onManualServiceChange();
     selectManualPaymentMethod(metodoPago);
-    alert(`✅ Ingreso registrado correctamente (${metodoPago} · ${formatCOP(data.monto_total)}).`);
+    const notionNote = data.notion_error
+      ? `\n\n⚠️ Aviso de Notion: ${data.notion_error}`
+      : data.notion_synced
+        ? '\n🗓️ Sincronizada en Notion Calendar.'
+        : '';
+    alert(
+      `✅ Ingreso registrado correctamente (${metodoPago} · ${formatCOP(data.monto_total)}).${notionNote}`
+    );
     await loadAdminData();
     if (window.innerWidth <= 768) {
       switchAdminSection('turnos');
@@ -2136,10 +2189,8 @@ async function handleAdminConfirmManualPayment(citaId, metodoPago) {
   try {
     const res = await fetch(`${API_BASE}/api/citas/${encodeURIComponent(citaId)}/confirmar-pago`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${state.adminToken}`,
-      },
+      credentials: 'same-origin',
+      headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ metodo_pago: metodoPago }),
     });
     const data = await res.json();
@@ -2149,6 +2200,241 @@ async function handleAdminConfirmManualPayment(citaId, metodoPago) {
     await loadAdminData();
   } catch (err) {
     alert(`Error: ${err.message}`);
+  }
+}
+
+async function handleAdminCompleteCita(citaId) {
+  const cita = (state.adminCitas || []).find((c) => c.id === citaId);
+  const label = cita ? `${cita.cliente_nombre} (${cita.servicio_nombre || 'Servicio'})` : 'este turno';
+
+  if (
+    !confirm(
+      `¿Marcar como COMPLETADO el turno de ${label}?\n\n` +
+        `• Se limpiará automáticamente de tu calendario de Notion.\n` +
+        `• Quedará guardado únicamente como registro histórico (🏁 COMPLETADA) sin perder el ingreso en Caja.`
+    )
+  ) {
+    return;
+  }
+
+  try {
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/citas/${encodeURIComponent(citaId)}/completar`,
+      {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+      },
+      12000
+    );
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'No se pudo completar el turno.');
+    }
+    const extraNotion = data.notion_error
+      ? `\n\n⚠️ Aviso de Notion: ${data.notion_error}`
+      : data.notion_archived
+        ? '\n🗓️ Limpiado de tu Notion Calendar correctamente.'
+        : '';
+    alert(`✅ ${data.mensaje || 'Turno completado y guardado en tu historial.'}${extraNotion}`);
+    await loadAdminData();
+  } catch (err) {
+    alert(`Error completando turno: ${err.message}`);
+  }
+}
+
+async function loadAdminScheduleConfig() {
+  if (!state.adminToken) return;
+  try {
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/admin/horario`,
+      {
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders(),
+      },
+      7000
+    );
+    if (!res.ok || !data.ok || !data.horario) return;
+    state.scheduleConfig = data.horario;
+    const openEl = document.getElementById('schedOpen');
+    const lastEl = document.getElementById('schedLastStart');
+    const closeEl = document.getElementById('schedClose');
+    const msgEl = document.getElementById('schedStatusMsg');
+    if (openEl) openEl.value = data.horario.open_hhmm || '08:00';
+    if (lastEl) lastEl.value = data.horario.last_start_hhmm || '17:00';
+    if (closeEl) closeEl.value = data.horario.close_hhmm || '18:00';
+    if (msgEl) {
+      msgEl.innerHTML = `Horario activo ahora: apertura <strong>${escapeHtml(data.horario.open_hhmm)}</strong> · última cita permitida <strong>${escapeHtml(data.horario.last_start_hhmm)}</strong> · cierre máximo <strong>${escapeHtml(data.horario.close_hhmm)}</strong>.`;
+    }
+  } catch (err) {
+    console.error('Error cargando límite horario:', err);
+  }
+}
+
+function applySchedulePreset(openHhmm, lastStartHhmm, closeHhmm) {
+  const openEl = document.getElementById('schedOpen');
+  const lastEl = document.getElementById('schedLastStart');
+  const closeEl = document.getElementById('schedClose');
+  if (openEl) openEl.value = openHhmm;
+  if (lastEl) lastEl.value = lastStartHhmm;
+  if (closeEl) closeEl.value = closeHhmm;
+}
+
+async function handleSaveScheduleConfig(event) {
+  event.preventDefault();
+  if (!state.adminToken) return;
+  const open_hhmm = document.getElementById('schedOpen')?.value || '08:00';
+  const last_start_hhmm = document.getElementById('schedLastStart')?.value || '17:00';
+  const close_hhmm = document.getElementById('schedClose')?.value || '18:00';
+  const btn = document.getElementById('btnSaveScheduleConfig');
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ Guardando...';
+  }
+
+  try {
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/admin/horario`,
+      {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ open_hhmm, last_start_hhmm, close_hhmm }),
+      },
+      9000
+    );
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'No se pudo guardar el límite de horario.');
+    }
+    state.scheduleConfig = data.horario;
+    state.availabilityCache.clear();
+    const msgEl = document.getElementById('schedStatusMsg');
+    if (msgEl) {
+      msgEl.innerHTML = `✅ Guardado: apertura <strong>${escapeHtml(data.horario.open_hhmm)}</strong> · última cita permitida <strong>${escapeHtml(data.horario.last_start_hhmm)}</strong> · cierre máximo <strong>${escapeHtml(data.horario.close_hhmm)}</strong>.`;
+    }
+    alert(`✅ ${data.mensaje || 'Límite de horario guardado. Ya aplica en la página y el Bot.'}`);
+  } catch (err) {
+    alert(`Error: ${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '💾 Guardar Límite';
+    }
+  }
+}
+
+function openAdminGuideModal() {
+  const modal = document.getElementById('adminGuideModal');
+  if (!modal) return;
+  modal.classList.remove('hidden');
+  document.getElementById('inputAdminGuideMsg')?.focus();
+}
+
+function closeAdminGuideModal() {
+  document.getElementById('adminGuideModal')?.classList.add('hidden');
+}
+
+function closeAdminGuideIfBackdrop(event) {
+  if (event.target && event.target.id === 'adminGuideModal') {
+    closeAdminGuideModal();
+  }
+}
+
+function formatGuideReplyHtml(rawText) {
+  const escaped = escapeHtml(rawText || '');
+  return escaped
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*([^*\n]+)\*/g, '<strong>$1</strong>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\n/g, '<br/>');
+}
+
+function appendAdminGuideBubble(role, text) {
+  const box = document.getElementById('adminGuideMessages');
+  if (!box) return;
+  const div = document.createElement('div');
+  div.className = `chat-bubble ${role === 'user' ? 'chat-bubble-admin' : 'chat-bubble-bot'}`;
+  div.innerHTML =
+    role === 'user'
+      ? `<div style="font-size:0.68rem; font-weight:800; opacity:0.75; margin-bottom:0.12rem;">Tú (Mamá)</div><div>${escapeHtml(text)}</div>`
+      : `<div style="font-size:0.68rem; font-weight:800; opacity:0.75; margin-bottom:0.12rem;">💡 Bot Guía IA</div><div>${formatGuideReplyHtml(text)}</div>`;
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+}
+
+function askAdminGuideQuick(questionText) {
+  const input = document.getElementById('inputAdminGuideMsg');
+  if (!input) return;
+  input.value = questionText;
+  const form = document.getElementById('adminGuideForm');
+  if (form) {
+    form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+  }
+}
+
+async function handleAdminGuideSubmit(event) {
+  event.preventDefault();
+  const input = document.getElementById('inputAdminGuideMsg');
+  const btn = document.getElementById('btnSendAdminGuide');
+  const box = document.getElementById('adminGuideMessages');
+  if (!input || !box) return;
+
+  const message = input.value.trim();
+  if (!message) return;
+
+  input.value = '';
+  input.disabled = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '...';
+  }
+
+  appendAdminGuideBubble('user', message);
+
+  const typingDiv = document.createElement('div');
+  typingDiv.className = 'chat-bubble chat-bubble-bot';
+  typingDiv.textContent = '💭 Pensando la explicación más fácil para ti...';
+  box.appendChild(typingDiv);
+  box.scrollTop = box.scrollHeight;
+
+  try {
+    const historyToSend = state.adminGuideHistory.slice(-10);
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/admin/asistente-mama`,
+      {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ message, history: historyToSend }),
+      },
+      18000
+    );
+    typingDiv.remove();
+
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'No pude responder en este momento.');
+    }
+
+    const reply = data.reply || 'Aquí estoy para ayudarte, ¿me repites tu pregunta? 🌸';
+    state.adminGuideHistory.push({ role: 'user', text: message });
+    state.adminGuideHistory.push({ role: 'model', text: reply });
+    if (state.adminGuideHistory.length > 20) {
+      state.adminGuideHistory = state.adminGuideHistory.slice(-20);
+    }
+    appendAdminGuideBubble('model', reply);
+  } catch (err) {
+    typingDiv.remove();
+    appendAdminGuideBubble(
+      'model',
+      `Tuve una pequeña pausa (${err.message}). Intenta preguntarme de nuevo en unos segundos 🙏.`
+    );
+  } finally {
+    input.disabled = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Enviar';
+    }
+    input.focus();
   }
 }
 
@@ -2188,6 +2474,7 @@ function switchAdminSection(section) {
 
 function renderAdminKpis() {
   const confirmadas = state.adminCitas.filter((c) => c.estado === 'CONFIRMADA');
+  const completadasCount = confirmadas.filter((c) => Boolean(c.completada)).length;
   const pendientesEfectivo = state.adminCitas.filter(
     (c) => c.estado === 'PENDIENTE_APROBACION' || Boolean(c.es_solicitud_efectivo)
   );
@@ -2210,7 +2497,7 @@ function renderAdminKpis() {
     <div class="kpi-card">
       <div class="kpi-label">Citas Confirmadas</div>
       <div class="kpi-value">${confirmadas.length}</div>
-      <div style="font-size:0.78rem; color:#16794b;">Total agenda: ${formatCOP(ingresosConfirmados)}</div>
+      <div style="font-size:0.78rem; color:#16794b;">Total caja: ${formatCOP(ingresosConfirmados)} · 🏁 ${completadasCount} completada(s)</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Efectivo por Aprobar</div>
@@ -2253,6 +2540,14 @@ function extractMaintenanceNoteFromCita(cita) {
   return match ? match[1].trim() : '';
 }
 
+function matchesAdminStatusFilter(cita, filtroEstado, hideCompletedInAll) {
+  const isComp = Boolean(cita.completada);
+  if (filtroEstado === 'COMPLETADA') return isComp;
+  if (filtroEstado === 'CONFIRMADA') return cita.estado === 'CONFIRMADA' && !isComp;
+  if (filtroEstado === 'TODOS') return hideCompletedInAll ? !isComp : true;
+  return cita.estado === filtroEstado;
+}
+
 function renderAdminTurnosPorJornada() {
   const board = document.getElementById('adminShiftsBoard');
   if (!board) return;
@@ -2262,7 +2557,7 @@ function renderAdminTurnosPorJornada() {
   const filtroFecha = document.getElementById('adminFilterFecha')?.value || '';
 
   const filtradas = state.adminCitas
-    .filter((c) => (filtroEstado === 'TODOS' ? true : c.estado === filtroEstado))
+    .filter((c) => matchesAdminStatusFilter(c, filtroEstado, true))
     .filter((c) =>
       filtroMetodo === 'TODOS' ? true : classifyPaymentMethod(c.metodo_pago).group === filtroMetodo
     )
@@ -2276,7 +2571,7 @@ function renderAdminTurnosPorJornada() {
   const turnos = {
     manana: { titulo: '🌅 Turno Mañana (08:00 - 11:59)', items: [] },
     mediodia: { titulo: '☀️ Turno Mediodía (12:00 - 14:59)', items: [] },
-    tarde: { titulo: '🌇 Turno Tarde (15:00 - 18:00)', items: [] },
+    tarde: { titulo: '🌇 Turno Tarde (15:00+)', items: [] },
   };
 
   filtradas.forEach((cita) => {
@@ -2309,11 +2604,15 @@ function renderAdminTurnosPorJornada() {
                   waPhone && waPhone !== '0000000000'
                     ? `https://wa.me/${waPhone.startsWith('57') ? waPhone : '57' + waPhone}`
                     : '#';
+                const isComp = Boolean(c.completada);
+                const canComplete = c.estado === 'CONFIRMADA' && !isComp;
+                const badgeCls = isComp ? 'status-COMPLETADA' : `status-${escapeHtml(c.estado)}`;
+                const badgeText = isComp ? '🏁 COMPLETADA' : c.estado;
                 return `
-                  <div class="ticket-mini-card">
+                  <div class="ticket-mini-card ${isComp ? 'ticket-completed-card' : ''}">
                     <div class="admin-item-header">
                       <span class="ticket-time-pill">🗓️ ${escapeHtml(c._ymd)} · ⏰ ${escapeHtml(c._hhmm)}</span>
-                      <span class="status-badge status-${escapeHtml(c.estado)}">${escapeHtml(c.estado)}</span>
+                      <span class="status-badge ${badgeCls}">${escapeHtml(badgeText)}</span>
                     </div>
                     <div style="font-weight:700; margin-top:0.25rem;">${mantDetalle ? '🛠️' : '💇‍♀️'} ${escapeHtml(srvLabel)}</div>
                     <div>👤 ${escapeHtml(c.cliente_nombre)} ${
@@ -2325,6 +2624,15 @@ function renderAdminTurnosPorJornada() {
                       <span class="method-badge ${payInfo.cls}">${payInfo.label}</span>
                       <span><strong>${formatCOP(c.monto_total)}</strong> (80%: ${formatCOP(reembolso80)})</span>
                     </div>
+                    ${
+                      canComplete
+                        ? `<div class="admin-item-actions" style="margin-top:0.45rem;">
+                             <button type="button" class="btn btn-success btn-sm" onclick="handleAdminCompleteCita('${escapeHtml(c.id)}')" title="Marcar turno atendido y limpiar de Notion Calendar">
+                               ✅ Completar y Limpiar Notion
+                             </button>
+                           </div>`
+                        : ''
+                    }
                   </div>
                 `;
               })
@@ -2349,7 +2657,7 @@ function renderAdminCitas() {
   const filtroMetodo = document.getElementById('adminFilterMetodo')?.value || 'TODOS';
 
   const lista = state.adminCitas
-    .filter((c) => (filtro === 'TODOS' ? true : c.estado === filtro))
+    .filter((c) => matchesAdminStatusFilter(c, filtro, false))
     .filter((c) =>
       filtroMetodo === 'TODOS' ? true : classifyPaymentMethod(c.metodo_pago).group === filtroMetodo
     );
@@ -2368,24 +2676,39 @@ function renderAdminCitas() {
       const srvLabel = mantDetalle
         ? `${c.servicio_nombre || 'Mantenimiento'} (${mantDetalle})`
         : c.servicio_nombre || 'Servicio';
+      const isComp = Boolean(c.completada);
       const isPendingCash = c.estado === 'PENDIENTE_APROBACION' || Boolean(c.es_solicitud_efectivo);
-      const canCancel = c.estado === 'CONFIRMADA' || c.estado === 'PENDIENTE_PAGO';
+      const canComplete = c.estado === 'CONFIRMADA' && !isComp;
+      const canCancel = !isComp && (c.estado === 'CONFIRMADA' || c.estado === 'PENDIENTE_PAGO');
       const canConfirmManual = c.estado === 'PENDIENTE_PAGO' && !isPendingCash;
       const canMarkRefunded = c.estado === 'REEMBOLSO_MANUAL_PENDIENTE';
+      const badgeCls = isComp
+        ? 'status-COMPLETADA'
+        : `status-${escapeHtml(isPendingCash ? 'PENDIENTE_APROBACION' : c.estado)}`;
+      const badgeLabel = isComp
+        ? '🏁 COMPLETADA (REGISTRO)'
+        : isPendingCash
+          ? 'POR APROBAR'
+          : c.estado;
 
       return `
-        <div class="admin-item">
+        <div class="admin-item ${isComp ? 'ticket-completed-card' : ''}">
           <div class="admin-item-header">
             <strong>${escapeHtml(c.cliente_nombre)} (${escapeHtml(c.cliente_telefono)})</strong>
             <div style="display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;">
               <span class="method-badge ${payInfo.cls}">${payInfo.label}</span>
-              <span class="status-badge status-${escapeHtml(isPendingCash ? 'PENDIENTE_APROBACION' : c.estado)}">${escapeHtml(isPendingCash ? 'POR APROBAR' : c.estado)}</span>
+              <span class="status-badge ${badgeCls}">${escapeHtml(badgeLabel)}</span>
             </div>
           </div>
           <div>${mantDetalle ? '🛠️' : '💇‍♀️'} <strong>${escapeHtml(srvLabel)}</strong> · 🗓️ ${escapeHtml(formatDateTimeLocal(c.fecha_hora_inicio))}</div>
           <div>💳 Total (100%): <strong>${formatCOP(c.monto_total)}</strong> | Retención (20%): <strong>${formatCOP(retencion20)}</strong> | Reembolso (80%): <strong style="color:#185170;">${formatCOP(reembolso80)}</strong></div>
           <div style="font-size:0.76rem; color:#687082;">Ref: <code>${escapeHtml(c.wompi_reference || 'N/A')}</code> · Nota/Tx: <code>${escapeHtml(c.wompi_transaction_id || 'Pendiente')}</code></div>
           <div class="admin-item-actions">
+            ${
+              canComplete
+                ? `<button type="button" class="btn btn-success btn-sm" onclick="handleAdminCompleteCita('${escapeHtml(c.id)}')">✅ Completar (Limpiar Notion)</button>`
+                : ''
+            }
             ${
               isPendingCash
                 ? `<button type="button" class="btn btn-success btn-sm" onclick="handleAdminCashDecision('${escapeHtml(c.id)}', 'APROBAR')">✅ Aceptar Efectivo</button>

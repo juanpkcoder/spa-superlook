@@ -1938,4 +1938,80 @@ label {
   border: 0;
 }
 
+/* ========================================================================== */
+/* HORARIO LÍMITE NOCTURNO, TURNOS COMPLETADOS & BOT GUÍA INTERNO MAMÁ        */
+/* ========================================================================== */
+.schedule-limit-box {
+  background: linear-gradient(135deg, var(--blue-50) 0%, var(--pink-50) 100%);
+  border: 1.5px solid var(--blue-200);
+  border-radius: var(--radius-md);
+  padding: 0.9rem 1rem;
+  margin-bottom: 1.05rem;
+}
+
+.schedule-limit-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-bottom: 0.75rem;
+}
+
+.schedule-limit-header strong {
+  color: var(--blue-800);
+  font-size: 0.88rem;
+}
+
+.schedule-limit-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.65rem;
+  align-items: end;
+}
+
+.status-COMPLETADA {
+  background: #e6f4ea;
+  color: #137333;
+  border: 1px solid #b7e1c4;
+}
+
+.ticket-completed-card {
+  border-left: 4px solid #157347;
+  background: linear-gradient(135deg, #ffffff 0%, #f5fcf8 100%);
+}
+
+.fab-admin-guide {
+  background: linear-gradient(135deg, #9e3363 0%, #2478a6 100%);
+  bottom: 1.15rem;
+}
+
+.admin-guide-sheet {
+  border-top-color: var(--blue-600);
+}
+
+.admin-guide-chips {
+  margin-bottom: 0.7rem;
+}
+
+.admin-guide-messages {
+  height: 330px;
+}
+
+@media (max-width: 768px) {
+  .schedule-limit-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .schedule-limit-grid > .form-group:last-child {
+    grid-column: 1 / -1;
+  }
+
+  body[data-page="admin"] .fab-admin-guide {
+    bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
+    right: 0.85rem;
+  }
+}
+
+
 

@@ -5,6 +5,7 @@ import {
   Env,
   EstadoCita,
   formatCOP,
+  isCompletedCita,
   isPendingCashApprovalCita,
   NOMBRE_OFICIAL_NEGOCIO,
   ServicioRow,
@@ -36,7 +37,11 @@ interface NotionSyncState {
   citaToPage: Record<string, string>;
   pageToCita: Record<string, string>;
   titlePropName?: string;
+  datePropName?: string;
+  propTypes?: Record<string, string>;
   lastPullAt?: number;
+  lastError?: string;
+  lastErrorAt?: number;
 }
 
 export interface NotionSyncSummary {
@@ -160,6 +165,8 @@ export async function getNotionConnectionStatus(env: Env): Promise<{
   connected_at: string | null;
   last_pull_at: number | null;
   synced_count: number;
+  last_error: string | null;
+  last_error_at: number | null;
 }> {
   const cfg = await resolveNotionConfig(env);
   const syncState = env.DB ? await readNotionSyncState(env.DB) : { citaToPage: {}, pageToCita: {} };
@@ -174,6 +181,8 @@ export async function getNotionConnectionStatus(env: Env): Promise<{
     connected_at: cfg.connectedAt || null,
     last_pull_at: syncState.lastPullAt || null,
     synced_count: Object.keys(syncState.citaToPage || {}).length,
+    last_error: syncState.lastError || null,
+    last_error_at: syncState.lastErrorAt || null,
   };
 }
 
@@ -269,7 +278,12 @@ async function readNotionSyncState(db: D1Database): Promise<NotionSyncState> {
       citaToPage: parsed.citaToPage && typeof parsed.citaToPage === 'object' ? parsed.citaToPage : {},
       pageToCita: parsed.pageToCita && typeof parsed.pageToCita === 'object' ? parsed.pageToCita : {},
       titlePropName: typeof parsed.titlePropName === 'string' ? parsed.titlePropName : undefined,
+      datePropName: typeof parsed.datePropName === 'string' ? parsed.datePropName : undefined,
+      propTypes:
+        parsed.propTypes && typeof parsed.propTypes === 'object' ? parsed.propTypes : undefined,
       lastPullAt: typeof parsed.lastPullAt === 'number' ? parsed.lastPullAt : 0,
+      lastError: typeof parsed.lastError === 'string' ? parsed.lastError : undefined,
+      lastErrorAt: typeof parsed.lastErrorAt === 'number' ? parsed.lastErrorAt : undefined,
     };
   } catch {
     return { citaToPage: {}, pageToCita: {}, lastPullAt: 0 };
@@ -296,6 +310,18 @@ async function saveNotionSyncState(db: D1Database, state: NotionSyncState): Prom
     )
     .bind(NOTION_SYNC_STORAGE_KEY, JSON.stringify(state), nowIso)
     .run();
+}
+
+async function recordNotionError(db: D1Database | undefined, errorMsg: string): Promise<void> {
+  if (!db) return;
+  try {
+    const st = await readNotionSyncState(db);
+    st.lastError = String(errorMsg || 'Error desconocido en Notion').slice(0, 320);
+    st.lastErrorAt = Date.now();
+    await saveNotionSyncState(db, st);
+  } catch {
+    // No bloquear por registro de diagnóstico
+  }
 }
 
 async function notionFetch<T = Record<string, unknown>>(
@@ -336,6 +362,23 @@ async function notionFetch<T = Record<string, unknown>>(
   }
 }
 
+interface NotionSchemaInfo {
+  titlePropName: string;
+  datePropName: string;
+  propTypes: Record<string, string>;
+}
+
+function extractPropTypesMap(
+  rawProps?: Record<string, { id?: string; name?: string; type?: string }>
+): Record<string, string> {
+  const map: Record<string, string> = {};
+  if (!rawProps) return map;
+  for (const [name, def] of Object.entries(rawProps)) {
+    if (def?.type) map[name] = def.type;
+  }
+  return map;
+}
+
 /**
  * Inspecciona la base de datos de Notion y asegura que tenga todas las columnas
  * necesarias para la agenda de Mamá y Notion Calendar.
@@ -343,13 +386,25 @@ async function notionFetch<T = Record<string, unknown>>(
 export async function ensureNotionDatabaseSchema(
   env: Env,
   overrideCfg?: { token: string; databaseId: string }
-): Promise<{ ok: boolean; titlePropName: string; databaseTitle?: string; error?: string }> {
+): Promise<{
+  ok: boolean;
+  titlePropName: string;
+  datePropName: string;
+  propTypes?: Record<string, string>;
+  databaseTitle?: string;
+  error?: string;
+}> {
   const cfg = overrideCfg
     ? { token: overrideCfg.token.trim(), databaseId: extractNotionDatabaseId(overrideCfg.databaseId) }
     : await resolveNotionConfig(env);
 
   if (!cfg.token || !cfg.databaseId) {
-    return { ok: false, titlePropName: 'Cita', error: 'Notion no está conectado todavía.' };
+    return {
+      ok: false,
+      titlePropName: 'Cita',
+      datePropName: 'Fecha',
+      error: 'Notion no está conectado todavía.',
+    };
   }
 
   const dbId = normalizeNotionId(cfg.databaseId);
@@ -359,20 +414,24 @@ export async function ensureNotionDatabaseSchema(
   }>(cfg.token, `/databases/${dbId}`);
 
   if (!getRes.ok || !getRes.data?.properties) {
+    const friendlyErr =
+      getRes.status === 404
+        ? 'No se encontró esa base de datos en Notion. Verifica que le diste acceso a tu integración (••• → Connections).'
+        : getRes.status === 401
+          ? 'El token de Notion es inválido o fue revocado.'
+          : getRes.error || 'No se pudo leer la base de datos de Notion.';
+    await recordNotionError(env.DB, friendlyErr);
     return {
       ok: false,
       titlePropName: 'Cita',
-      error:
-        getRes.status === 404
-          ? 'No se encontró esa base de datos en Notion. Verifica que le diste acceso a tu integración (••• → Connections).'
-          : getRes.status === 401
-            ? 'El token de Notion es inválido o fue revocado.'
-            : getRes.error || 'No se pudo leer la base de datos de Notion.',
+      datePropName: 'Fecha',
+      error: friendlyErr,
     };
   }
 
   const existingProps = getRes.data.properties;
   const databaseTitle = (getRes.data.title || []).map((t) => t.plain_text || '').join('').trim();
+
   let titlePropName = 'Cita';
   for (const [propName, propDef] of Object.entries(existingProps)) {
     if (propDef?.type === 'title') {
@@ -381,8 +440,25 @@ export async function ensureNotionDatabaseSchema(
     }
   }
 
+  // Reutilizar columna Fecha (o la columna date ya conectada a Notion Calendar, ej. "Date")
+  let datePropName = '';
+  if (existingProps.Fecha?.type === 'date') {
+    datePropName = 'Fecha';
+  } else {
+    for (const [propName, propDef] of Object.entries(existingProps)) {
+      if (propDef?.type === 'date') {
+        datePropName = propName;
+        break;
+      }
+    }
+  }
+  const needsFechaCreate = !datePropName;
+  if (!datePropName) {
+    datePropName = 'Fecha';
+  }
+
   const desiredProps: Record<string, unknown> = {
-    Fecha: { date: {} },
+    ...(needsFechaCreate ? { Fecha: { date: {} } } : {}),
     Estado: {
       select: {
         options: [
@@ -433,29 +509,69 @@ export async function ensureNotionDatabaseSchema(
     }
   }
 
+  let finalPropTypes = extractPropTypesMap(existingProps);
+
   if (Object.keys(missingProps).length > 0) {
-    const patchRes = await notionFetch(cfg.token, `/databases/${dbId}`, {
+    let patchRes = await notionFetch<{
+      properties?: Record<string, { id?: string; name?: string; type?: string }>;
+    }>(cfg.token, `/databases/${dbId}`, {
       method: 'PATCH',
       body: { properties: missingProps },
     });
-    if (!patchRes.ok) {
+
+    // Fallback si Notion rechaza el formato 'colombian_peso' en ciertas versiones
+    if (!patchRes.ok && 'Valor COP' in missingProps) {
+      const retryProps = {
+        ...missingProps,
+        'Valor COP': { number: { format: 'number_with_commas' } },
+      };
+      patchRes = await notionFetch<{
+        properties?: Record<string, { id?: string; name?: string; type?: string }>;
+      }>(cfg.token, `/databases/${dbId}`, {
+        method: 'PATCH',
+        body: { properties: retryProps },
+      });
+    }
+
+    if (patchRes.ok && patchRes.data?.properties) {
+      finalPropTypes = extractPropTypesMap(patchRes.data.properties);
+    } else if (!patchRes.ok) {
       console.error('Error actualizando columnas en Notion:', patchRes.error);
+      await recordNotionError(
+        env.DB,
+        `No se pudieron crear algunas columnas en Notion: ${patchRes.error || 'error desconocido'}`
+      );
     }
   }
 
-  const syncState = await readNotionSyncState(env.DB);
-  syncState.titlePropName = titlePropName;
-  await saveNotionSyncState(env.DB, syncState);
+  if (env.DB) {
+    const syncState = await readNotionSyncState(env.DB);
+    syncState.titlePropName = titlePropName;
+    syncState.datePropName = datePropName;
+    syncState.propTypes = finalPropTypes;
+    if (finalPropTypes[datePropName] === 'date') {
+      delete syncState.lastError;
+      delete syncState.lastErrorAt;
+    }
+    await saveNotionSyncState(env.DB, syncState);
+  }
 
-  return { ok: true, titlePropName, databaseTitle };
+  return { ok: true, titlePropName, datePropName, propTypes: finalPropTypes, databaseTitle };
 }
 
 function buildNotionPropertiesForCita(
   cita: CitaConServicioRow,
-  titlePropName: string,
+  schema: NotionSchemaInfo,
   origen?: 'Web' | 'WhatsApp Bot' | 'Panel Mamá' | 'Manual Notion',
   notasExtra?: string
 ): Record<string, unknown> {
+  const { titlePropName, datePropName, propTypes } = schema;
+  const hasSchemaMap = Object.keys(propTypes || {}).length > 0;
+  const getType = (name: string, fallback: string): string | null => {
+    if (!hasSchemaMap) return fallback;
+    return propTypes[name] || null;
+  };
+
   const servicioNombre = cita.servicio_nombre || `Servicio #${cita.servicio_id}`;
   const cleanPhone = normalizeWhatsAppPhone(cita.cliente_telefono || '');
   const hasRealPhone = cleanPhone.length >= 10 && cleanPhone !== '0000000000';
@@ -468,49 +584,80 @@ function buildNotionPropertiesForCita(
     [titlePropName]: {
       title: [{ text: { content: titleText } }],
     },
-    Fecha: {
+  };
+
+  const setTypedProp = (name: string, expectedType: string, value: string | number | null) => {
+    const actualType = getType(name, expectedType);
+    if (!actualType) return;
+    if (actualType === 'select') {
+      if (value) props[name] = { select: { name: String(value) } };
+    } else if (actualType === 'rich_text') {
+      props[name] = {
+        rich_text: value ? [{ text: { content: String(value) } }] : [],
+      };
+    } else if (actualType === 'phone_number') {
+      props[name] = { phone_number: value ? String(value) : null };
+    } else if (actualType === 'url') {
+      props[name] = { url: value ? String(value) : null };
+    } else if (actualType === 'number') {
+      const n = Number(value);
+      props[name] = { number: Number.isFinite(n) ? n : null };
+    }
+    // Si el tipo real en Notion es incompatible (ej. formula/status personalizado), se omite para no causar HTTP 400
+  };
+
+  if (getType(datePropName, 'date') === 'date') {
+    props[datePropName] = {
       date: {
         start: toBogotaOffsetIso(cita.fecha_hora_inicio),
         end: toBogotaOffsetIso(cita.fecha_hora_fin),
       },
-    },
-    Estado: {
-      select: { name: estadoLabel },
-    },
-    Servicio: {
-      rich_text: [{ text: { content: servicioNombre.slice(0, 200) } }],
-    },
-    Clienta: {
-      rich_text: [{ text: { content: (cita.cliente_nombre || '').slice(0, 200) } }],
-    },
-    WhatsApp: {
-      phone_number: hasRealPhone ? `+${cleanPhone}` : null,
-    },
-    'Chat WhatsApp': {
-      url: waUrl,
-    },
-    'Medio de Pago': {
-      select: { name: metodoLabel },
-    },
-    'Valor COP': {
-      number: Number(cita.monto_total || 0),
-    },
-    'Código': {
-      rich_text: [{ text: { content: String(cita.wompi_reference || cita.id.slice(0, 8)).slice(0, 100) } }],
-    },
-    'ID Sistema': {
-      rich_text: [{ text: { content: cita.id } }],
-    },
-  };
+    };
+  }
+
+  setTypedProp('Estado', 'select', estadoLabel);
+  setTypedProp('Servicio', 'rich_text', servicioNombre.slice(0, 200));
+  setTypedProp('Clienta', 'rich_text', (cita.cliente_nombre || '').slice(0, 200));
+  setTypedProp('WhatsApp', 'phone_number', hasRealPhone ? `+${cleanPhone}` : null);
+  setTypedProp('Chat WhatsApp', 'url', waUrl);
+  setTypedProp('Medio de Pago', 'select', metodoLabel);
+  setTypedProp('Valor COP', 'number', Number(cita.monto_total || 0));
+  setTypedProp('Código', 'rich_text', String(cita.wompi_reference || cita.id.slice(0, 8)).slice(0, 100));
+  setTypedProp('ID Sistema', 'rich_text', cita.id);
 
   if (origen) {
-    props.Origen = { select: { name: origen } };
+    setTypedProp('Origen', 'select', origen);
   }
 
   if (notasExtra && notasExtra.trim()) {
-    props.Notas = { rich_text: [{ text: { content: notasExtra.trim().slice(0, 300) } }] };
+    setTypedProp('Notas', 'rich_text', notasExtra.trim().slice(0, 300));
   }
 
+  return props;
+}
+
+function buildMinimalNotionPropertiesForCita(
+  cita: CitaConServicioRow,
+  schema: NotionSchemaInfo
+): Record<string, unknown> {
+  const servicioNombre = cita.servicio_nombre || `Servicio #${cita.servicio_id}`;
+  const titleText = `${cita.cliente_nombre} — ${servicioNombre}`.slice(0, 180);
+  const props: Record<string, unknown> = {
+    [schema.titlePropName]: {
+      title: [{ text: { content: titleText } }],
+    },
+  };
+  if (!Object.keys(schema.propTypes).length || schema.propTypes[schema.datePropName] === 'date') {
+    props[schema.datePropName] = {
+      date: {
+        start: toBogotaOffsetIso(cita.fecha_hora_inicio),
+        end: toBogotaOffsetIso(cita.fecha_hora_fin),
+      },
+    };
+  }
+  if (schema.propTypes['ID Sistema'] === 'rich_text') {
+    props['ID Sistema'] = { rich_text: [{ text: { content: cita.id } }] };
+  }
   return props;
 }
 
@@ -521,7 +668,8 @@ export async function syncCitaToNotion(
   env: Env,
   citaOrId: CitaConServicioRow | string,
   origen?: 'Web' | 'WhatsApp Bot' | 'Panel Mamá' | 'Manual Notion',
-  notasExtra?: string
+  notasExtra?: string,
+  options: { isNew?: boolean } = {}
 ): Promise<{ ok: boolean; pageId?: string; skipped?: boolean; error?: string }> {
   const cfg = await resolveNotionConfig(env);
   if (cfg.source === 'none') {
@@ -547,19 +695,36 @@ export async function syncCitaToNotion(
       return { ok: false, error: 'Cita no encontrada para sincronizar con Notion' };
     }
 
-    const dbId = normalizeNotionId(cfg.databaseId);
-    const syncState = await readNotionSyncState(env.DB);
-    let titlePropName = syncState.titlePropName;
+    // Las citas completadas se limpian de Notion y permanecen únicamente como registro histórico
+    if (isCompletedCita(cita)) {
+      return { ok: true, skipped: true };
+    }
 
-    if (!titlePropName) {
+    const dbId = normalizeNotionId(cfg.databaseId);
+    let syncState = await readNotionSyncState(env.DB);
+    let schema: NotionSchemaInfo = {
+      titlePropName: syncState.titlePropName || '',
+      datePropName: syncState.datePropName || '',
+      propTypes: syncState.propTypes || {},
+    };
+
+    if (!schema.titlePropName || !schema.datePropName || Object.keys(schema.propTypes).length === 0) {
       const schemaRes = await ensureNotionDatabaseSchema(env, cfg);
-      titlePropName = schemaRes.titlePropName || 'Cita';
+      if (!schemaRes.ok) {
+        return { ok: false, error: schemaRes.error };
+      }
+      schema = {
+        titlePropName: schemaRes.titlePropName || 'Cita',
+        datePropName: schemaRes.datePropName || 'Fecha',
+        propTypes: schemaRes.propTypes || {},
+      };
+      syncState = await readNotionSyncState(env.DB);
     }
 
     let pageId = syncState.citaToPage[cita.id];
 
-    // Si no está en caché local, buscar si ya existe en Notion por "ID Sistema"
-    if (!pageId) {
+    // Solo buscar en Notion por "ID Sistema" si NO es una cita recién creada y la columna existe
+    if (!pageId && !options.isNew && schema.propTypes['ID Sistema'] === 'rich_text') {
       const lookupRes = await notionFetch<{ results?: Array<{ id: string }> }>(
         cfg.token,
         `/databases/${dbId}/query`,
@@ -579,7 +744,7 @@ export async function syncCitaToNotion(
       }
     }
 
-    const properties = buildNotionPropertiesForCita(cita, titlePropName, origen, notasExtra);
+    let properties = buildNotionPropertiesForCita(cita, schema, origen, notasExtra);
 
     if (pageId) {
       const updateRes = await notionFetch<{ id: string }>(cfg.token, `/pages/${pageId}`, {
@@ -590,17 +755,46 @@ export async function syncCitaToNotion(
       if (updateRes.ok) {
         syncState.citaToPage[cita.id] = pageId;
         syncState.pageToCita[pageId] = cita.id;
+        delete syncState.lastError;
+        delete syncState.lastErrorAt;
         await saveNotionSyncState(env.DB, syncState);
         return { ok: true, pageId };
       }
 
+      // Si hubo HTTP 400 (posible cambio de columnas en Notion), refrescar esquema y reintentar PATCH
+      if (updateRes.status === 400) {
+        const refreshed = await ensureNotionDatabaseSchema(env, cfg);
+        if (refreshed.ok) {
+          schema = {
+            titlePropName: refreshed.titlePropName,
+            datePropName: refreshed.datePropName,
+            propTypes: refreshed.propTypes || {},
+          };
+          properties = buildNotionPropertiesForCita(cita, schema, origen, notasExtra);
+          const retryUpdate = await notionFetch<{ id: string }>(cfg.token, `/pages/${pageId}`, {
+            method: 'PATCH',
+            body: { properties },
+          });
+          if (retryUpdate.ok) {
+            syncState = await readNotionSyncState(env.DB);
+            syncState.citaToPage[cita.id] = pageId;
+            syncState.pageToCita[pageId] = cita.id;
+            delete syncState.lastError;
+            delete syncState.lastErrorAt;
+            await saveNotionSyncState(env.DB, syncState);
+            return { ok: true, pageId };
+          }
+        }
+      }
+
       // Si la página fue archivada/eliminada en Notion (404/400), recrearla si sigue activa
       if (updateRes.status !== 404 && updateRes.status !== 400) {
+        await recordNotionError(env.DB, updateRes.error || 'Error actualizando cita en Notion');
         return { ok: false, error: updateRes.error };
       }
     }
 
-    const createRes = await notionFetch<{ id: string }>(cfg.token, '/pages', {
+    let createRes = await notionFetch<{ id: string }>(cfg.token, '/pages', {
       method: 'POST',
       body: {
         parent: { database_id: dbId },
@@ -608,21 +802,126 @@ export async function syncCitaToNotion(
       },
     });
 
+    // Si Notion devuelve 400 por diferencia de columnas, re-inspeccionar esquema y reintentar
+    if (!createRes.ok && createRes.status === 400) {
+      const refreshed = await ensureNotionDatabaseSchema(env, cfg);
+      if (refreshed.ok) {
+        schema = {
+          titlePropName: refreshed.titlePropName,
+          datePropName: refreshed.datePropName,
+          propTypes: refreshed.propTypes || {},
+        };
+        properties = buildNotionPropertiesForCita(cita, schema, origen, notasExtra);
+        createRes = await notionFetch<{ id: string }>(cfg.token, '/pages', {
+          method: 'POST',
+          body: {
+            parent: { database_id: dbId },
+            properties,
+          },
+        });
+      }
+
+      // Último respaldo seguro: enviar solo Título + Fecha (+ ID Sistema) para que SIEMPRE aparezca en Notion Calendar
+      if (!createRes.ok && createRes.status === 400) {
+        createRes = await notionFetch<{ id: string }>(cfg.token, '/pages', {
+          method: 'POST',
+          body: {
+            parent: { database_id: dbId },
+            properties: buildMinimalNotionPropertiesForCita(cita, schema),
+          },
+        });
+      }
+    }
+
     if (!createRes.ok || !createRes.data?.id) {
-      console.error('Error creando página en Notion:', createRes.error);
-      return { ok: false, error: createRes.error };
+      const errMsg = createRes.error || 'No se pudo crear la página en Notion';
+      console.error('Error creando página en Notion:', errMsg);
+      await recordNotionError(env.DB, errMsg);
+      return { ok: false, error: errMsg };
     }
 
     const createdPageId = createRes.data.id;
+    syncState = await readNotionSyncState(env.DB);
     syncState.citaToPage[cita.id] = createdPageId;
     syncState.pageToCita[createdPageId] = cita.id;
-    syncState.titlePropName = titlePropName;
+    syncState.titlePropName = schema.titlePropName;
+    syncState.datePropName = schema.datePropName;
+    syncState.propTypes = schema.propTypes;
+    delete syncState.lastError;
+    delete syncState.lastErrorAt;
     await saveNotionSyncState(env.DB, syncState);
 
     return { ok: true, pageId: createdPageId };
   } catch (err) {
-    console.error('syncCitaToNotion unexpected error:', err);
-    return { ok: false, error: err instanceof Error ? err.message : 'Error inesperado en Notion' };
+    const errMsg = err instanceof Error ? err.message : 'Error inesperado en Notion';
+    console.error('syncCitaToNotion unexpected error:', errMsg);
+    await recordNotionError(env.DB, errMsg);
+    return { ok: false, error: errMsg };
+  }
+}
+
+/**
+ * Archiva (limpia) una cita de la base de datos y calendario de Notion cuando Mamá
+ * la marca como COMPLETADA en el panel interno, dejando únicamente el registro histórico en BD.
+ */
+export async function archiveCitaFromNotion(
+  env: Env,
+  citaId: string
+): Promise<{ ok: boolean; archived: boolean; skipped?: boolean; pageId?: string; error?: string }> {
+  const cfg = await resolveNotionConfig(env);
+  if (cfg.source === 'none') {
+    return { ok: true, archived: false, skipped: true };
+  }
+
+  try {
+    const dbId = normalizeNotionId(cfg.databaseId);
+    const syncState = await readNotionSyncState(env.DB);
+    let pageId = syncState.citaToPage[citaId];
+
+    if (!pageId && (!syncState.propTypes || syncState.propTypes['ID Sistema'] === 'rich_text')) {
+      const lookupRes = await notionFetch<{ results?: Array<{ id: string }> }>(
+        cfg.token,
+        `/databases/${dbId}/query`,
+        {
+          method: 'POST',
+          body: {
+            filter: {
+              property: 'ID Sistema',
+              rich_text: { equals: citaId },
+            },
+            page_size: 1,
+          },
+        }
+      );
+      if (lookupRes.ok && lookupRes.data?.results?.[0]?.id) {
+        pageId = lookupRes.data.results[0].id;
+      }
+    }
+
+    if (!pageId) {
+      return { ok: true, archived: false };
+    }
+
+    const archiveRes = await notionFetch<{ id: string }>(cfg.token, `/pages/${pageId}`, {
+      method: 'PATCH',
+      body: { archived: true },
+    });
+
+    if (!archiveRes.ok && archiveRes.status !== 404) {
+      const errMsg = archiveRes.error || 'No se pudo limpiar la cita en Notion';
+      await recordNotionError(env.DB, errMsg);
+      return { ok: false, archived: false, pageId, error: errMsg };
+    }
+
+    delete syncState.citaToPage[citaId];
+    delete syncState.pageToCita[pageId];
+    await saveNotionSyncState(env.DB, syncState);
+
+    return { ok: true, archived: true, pageId };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Error archivando cita en Notion';
+    await recordNotionError(env.DB, errMsg);
+    return { ok: false, archived: false, error: errMsg };
   }
 }
 
@@ -809,8 +1108,11 @@ async function executeSyncNotionBidirectional(
   lastMemoryNotionPullAt = Date.now();
 
   const dbId = normalizeNotionId(cfg.databaseId);
-  let titlePropName = syncState.titlePropName;
-  if (!titlePropName) {
+  let titlePropName = syncState.titlePropName || '';
+  let datePropName = syncState.datePropName || '';
+  let propTypes = syncState.propTypes || {};
+
+  if (!titlePropName || !datePropName || Object.keys(propTypes).length === 0) {
     const schemaRes = await ensureNotionDatabaseSchema(env, cfg);
     if (!schemaRes.ok) {
       return {
@@ -824,26 +1126,39 @@ async function executeSyncNotionBidirectional(
       };
     }
     titlePropName = schemaRes.titlePropName;
+    datePropName = schemaRes.datePropName;
+    propTypes = schemaRes.propTypes || {};
   }
 
   const yesterdayYmd = getTodayBogotaYmd(Date.now() - 24 * 60 * 60 * 1000);
-  const queryRes = await notionFetch<{ results?: NotionPageObject[] }>(
-    cfg.token,
-    `/databases/${dbId}/query`,
-    {
+  const runNotionQuery = (colName: string) =>
+    notionFetch<{ results?: NotionPageObject[] }>(cfg.token, `/databases/${dbId}/query`, {
       method: 'POST',
       body: {
         filter: {
-          property: 'Fecha',
+          property: colName,
           date: { on_or_after: yesterdayYmd },
         },
-        sorts: [{ property: 'Fecha', direction: 'ascending' }],
+        sorts: [{ property: colName, direction: 'ascending' }],
         page_size: 100,
       },
+    });
+
+  let queryRes = await runNotionQuery(datePropName);
+
+  // Si la columna de fecha fue renombrada en Notion, re-detectar esquema y reintentar una vez
+  if (!queryRes.ok && queryRes.status === 400) {
+    const refreshed = await ensureNotionDatabaseSchema(env, cfg);
+    if (refreshed.ok) {
+      titlePropName = refreshed.titlePropName;
+      datePropName = refreshed.datePropName;
+      propTypes = refreshed.propTypes || {};
+      queryRes = await runNotionQuery(datePropName);
     }
-  );
+  }
 
   if (!queryRes.ok) {
+    await recordNotionError(env.DB, queryRes.error || 'Error consultando base de datos de Notion');
     return {
       configured: true,
       pulledCreated: 0,
@@ -868,7 +1183,7 @@ async function executeSyncNotionBidirectional(
 
   for (const page of pages) {
     const props = page.properties || {};
-    const dateRange = readNotionDateRange(props.Fecha);
+    const dateRange = readNotionDateRange(props[datePropName] || props.Fecha || props.Date);
     const startDate = dateRange ? parseNotionDateToIso(dateRange.start) : null;
     if (!startDate) continue;
 
@@ -911,6 +1226,13 @@ async function executeSyncNotionBidirectional(
         .first<CitaConServicioRow>();
 
       if (existingCita) {
+        // Si la cita ya fue marcada COMPLETADA por Mamá, jamás revertirla ni cancelarla por haber sido archivada en Notion
+        if (isCompletedCita(existingCita)) {
+          delete syncState.citaToPage[existingCita.id];
+          delete syncState.pageToCita[page.id];
+          continue;
+        }
+
         syncState.citaToPage[existingCita.id] = page.id;
         syncState.pageToCita[page.id] = existingCita.id;
 
@@ -1072,33 +1394,55 @@ async function executeSyncNotionBidirectional(
     syncState.pageToCita[page.id] = citaId;
     pulledCreated++;
 
-    // Devolver el ID Sistema y campos normalizados a la página de Notion para no duplicarla nunca
-    await notionFetch(cfg.token, `/pages/${page.id}`, {
-      method: 'PATCH',
-      body: {
-        properties: {
-          'ID Sistema': { rich_text: [{ text: { content: citaId } }] },
-          Origen: { select: { name: 'Manual Notion' } },
-          Fecha: {
-            date: {
-              start: toBogotaOffsetIso(startIso),
-              end: toBogotaOffsetIso(endIso),
-            },
-          },
-          Estado: { select: { name: dbEstado === 'CONFIRMADA' ? 'Confirmada' : 'Pendiente pago' } },
-          'Medio de Pago': { select: { name: mapMetodoPagoToNotionLabel(metodoPago) } },
-          ...(!valorProp ? { 'Valor COP': { number: montoTotal } } : {}),
-          ...(!servicioProp ? { Servicio: { rich_text: [{ text: { content: matchedSrv.nombre } }] } } : {}),
-          ...(!clientaProp ? { Clienta: { rich_text: [{ text: { content: clienteNombre } }] } } : {}),
+    // Devolver el ID Sistema y campos normalizados a la página de Notion adaptados al esquema real
+    const writeBackProps: Record<string, unknown> = {
+      [datePropName]: {
+        date: {
+          start: toBogotaOffsetIso(startIso),
+          end: toBogotaOffsetIso(endIso),
         },
       },
+    };
+    if (!Object.keys(propTypes).length || propTypes['ID Sistema'] === 'rich_text') {
+      writeBackProps['ID Sistema'] = { rich_text: [{ text: { content: citaId } }] };
+    }
+    if (!Object.keys(propTypes).length || propTypes.Origen === 'select') {
+      writeBackProps.Origen = { select: { name: 'Manual Notion' } };
+    }
+    if (!Object.keys(propTypes).length || propTypes.Estado === 'select') {
+      writeBackProps.Estado = {
+        select: { name: dbEstado === 'CONFIRMADA' ? 'Confirmada' : 'Pendiente pago' },
+      };
+    }
+    if (!Object.keys(propTypes).length || propTypes['Medio de Pago'] === 'select') {
+      writeBackProps['Medio de Pago'] = { select: { name: mapMetodoPagoToNotionLabel(metodoPago) } };
+    }
+    if (!valorProp && (!Object.keys(propTypes).length || propTypes['Valor COP'] === 'number')) {
+      writeBackProps['Valor COP'] = { number: montoTotal };
+    }
+    if (!servicioProp && (!Object.keys(propTypes).length || propTypes.Servicio === 'rich_text')) {
+      writeBackProps.Servicio = { rich_text: [{ text: { content: matchedSrv.nombre } }] };
+    }
+    if (!clientaProp && (!Object.keys(propTypes).length || propTypes.Clienta === 'rich_text')) {
+      writeBackProps.Clienta = { rich_text: [{ text: { content: clienteNombre } }] };
+    }
+
+    await notionFetch(cfg.token, `/pages/${page.id}`, {
+      method: 'PATCH',
+      body: { properties: writeBackProps },
     }).catch(() => {});
   }
 
   syncState.lastPullAt = Date.now();
+  syncState.titlePropName = titlePropName;
+  syncState.datePropName = datePropName;
+  syncState.propTypes = propTypes;
+  delete syncState.lastError;
+  delete syncState.lastErrorAt;
   await saveNotionSyncState(env.DB, syncState);
 
   let pushed = 0;
+  let lastPushError: string | undefined;
   if (options.includePush) {
     const weekAgoIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
     const { results: dbCitas } = await env.DB.prepare(
@@ -1106,7 +1450,7 @@ async function executeSyncNotionBidirectional(
        FROM citas c
        LEFT JOIN servicios s ON s.id = c.servicio_id
        WHERE c.fecha_hora_inicio >= ?1
-         AND c.estado != 'CANCELADA'
+         AND c.estado NOT IN ('CANCELADA', 'RECHAZADA', 'REEMBOLSADA')
        ORDER BY c.fecha_hora_inicio ASC
        LIMIT 80`
     )
@@ -1114,6 +1458,9 @@ async function executeSyncNotionBidirectional(
       .all<CitaConServicioRow>();
 
     for (const cita of dbCitas || []) {
+      // No volver a subir citas ya completadas (fueron limpiadas de Notion)
+      if (isCompletedCita(cita)) continue;
+
       const originLabel =
         cita.wompi_transaction_id === 'NOTION-MANUAL'
           ? 'Manual Notion'
@@ -1123,7 +1470,11 @@ async function executeSyncNotionBidirectional(
               ? 'WhatsApp Bot'
               : 'Web';
       const pushRes = await syncCitaToNotion(env, cita, originLabel);
-      if (pushRes.ok) pushed++;
+      if (pushRes.ok && !pushRes.skipped) {
+        pushed++;
+      } else if (!pushRes.ok && pushRes.error) {
+        lastPushError = pushRes.error;
+      }
     }
   }
 
@@ -1134,6 +1485,7 @@ async function executeSyncNotionBidirectional(
     pulledApprovedCash,
     pulledRejectedCash,
     pushed,
+    ...(lastPushError && pushed === 0 ? { error: lastPushError } : {}),
   };
 }
 

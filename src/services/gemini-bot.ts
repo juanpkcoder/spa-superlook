@@ -1,9 +1,12 @@
 import {
   ChatSesionRow,
+  CitaConServicioRow,
   CitaRow,
   Env,
   formatCOP,
+  isCompletedCita,
   isMaintenanceService,
+  isPendingCashApprovalCita,
   MODALIDAD_ATENCION_RESERVA,
   NOMBRE_OFICIAL_NEGOCIO,
   ServicioRow,
@@ -13,9 +16,17 @@ import { createWompiPaymentLink } from './wompi';
 import { createBoldPaymentLink } from './bold';
 import { sendWhatsAppText, notifyAdminPhonesText } from './whatsapp';
 import { buildClientCitaUrl } from './security';
-import { createQuoteAndNotifyAdmin, ensureMaintenanceService } from './quotes';
-import { calcularBloquesDisponiblesFast, findBookingConflict } from './availability';
-import { syncCitaToNotion } from './notion';
+import { createQuoteAndNotifyAdmin, ensureMaintenanceService, listQuotes } from './quotes';
+import {
+  calcularBloquesDisponiblesFast,
+  findBookingConflict,
+  formatBogotaDateTimeReadable,
+  getBogotaDayUtcBounds,
+  getTodayBogotaYmd,
+  isWithinScheduleHours,
+  readScheduleConfig,
+} from './availability';
+import { getNotionConnectionStatus, syncCitaToNotion } from './notion';
 
 export interface AttachedImageInput {
   base64?: string;
@@ -252,7 +263,8 @@ async function executeBotTool(
     }
 
     const duracion = servicio?.duracion_minutos || 60;
-    const horarios = await calcularBloquesDisponibles(env.DB, fecha, duracion);
+    const scheduleCfg = await readScheduleConfig(env.DB);
+    const horarios = await calcularBloquesDisponiblesFast(env.DB, fecha, duracion, scheduleCfg);
 
     return {
       negocio: NOMBRE_OFICIAL_NEGOCIO,
@@ -261,6 +273,11 @@ async function executeBotTool(
       servicio_id: servicio?.id || servicioId,
       servicio: servicio?.nombre || 'Servicio general',
       duracion_minutos: duracion,
+      horario_atencion: {
+        apertura: scheduleCfg.open_hhmm,
+        ultima_hora_agendamiento: scheduleCfg.last_start_hhmm,
+        cierre_maximo: scheduleCfg.close_hhmm,
+      },
       horarios_disponibles: horarios,
     };
   }
@@ -446,14 +463,36 @@ async function executeBotTool(
     const fechaHoraFinIso = new Date(
       startDate.getTime() + servicio.duracion_minutos * 60 * 1000
     ).toISOString();
+
+    const scheduleCfg = await readScheduleConfig(env.DB);
+    const scheduleCheck = isWithinScheduleHours(
+      fechaHoraInicioIso,
+      servicio.duracion_minutos,
+      scheduleCfg
+    );
+    if (!scheduleCheck.allowed) {
+      const alternativas = await calcularBloquesDisponiblesFast(
+        env.DB,
+        memory.fecha_ymd,
+        servicio.duracion_minutos,
+        scheduleCfg
+      );
+      return {
+        ok: false,
+        error: scheduleCheck.reason || 'Horario fuera del límite de agendamiento.',
+        horarios_alternativos_ese_dia: alternativas,
+      };
+    }
+
     // REQUISITO 3D: Verificar solapamiento de horarios justo antes de insertar en D1/Supabase
     const conflicto = await findBookingConflict(env.DB, fechaHoraInicioIso, fechaHoraFinIso);
 
     if (conflicto) {
-      const alternativas = await calcularBloquesDisponibles(
+      const alternativas = await calcularBloquesDisponiblesFast(
         env.DB,
         memory.fecha_ymd,
-        servicio.duracion_minutos
+        servicio.duracion_minutos,
+        scheduleCfg
       );
       return {
         ok: false,
@@ -554,30 +593,35 @@ async function executeBotTool(
       pasarela: useBold ? 'Bold' : 'Wompi',
     };
 
-    // Sincronizar con la agenda de Notion de Mamá sin bloquear al usuario
-    syncCitaToNotion(
-      env,
-      {
-        id: citaId,
-        cliente_nombre: clienteNombre,
-        cliente_telefono: clienteTelefono,
-        servicio_id: servicio.id,
-        servicio_nombre: serviceDisplayName,
-        servicio_categoria: servicio.categoria,
-        fecha_hora_inicio: fechaHoraInicioIso,
-        fecha_hora_fin: fechaHoraFinIso,
-        estado: 'PENDIENTE_PAGO',
-        monto_total: montoTotal,
-        monto_reembolso_80: montoReembolso80,
-        wompi_reference: finalReference,
-        wompi_transaction_id: null,
-        metodo_pago: useBold ? 'BOLD' : 'WOMPI',
-        recordatorio_24h: 0,
-        recordatorio_2h: 0,
-        created_at: createdAt,
-      },
-      origin === 'WhatsApp Bot' ? 'WhatsApp Bot' : 'Web'
-    ).catch(() => {});
+    // Esperar brevemente la sincronización con Notion (máx 3.5s) para que no se corte en Vercel Edge
+    await Promise.race([
+      syncCitaToNotion(
+        env,
+        {
+          id: citaId,
+          cliente_nombre: clienteNombre,
+          cliente_telefono: clienteTelefono,
+          servicio_id: servicio.id,
+          servicio_nombre: serviceDisplayName,
+          servicio_categoria: servicio.categoria,
+          fecha_hora_inicio: fechaHoraInicioIso,
+          fecha_hora_fin: fechaHoraFinIso,
+          estado: 'PENDIENTE_PAGO',
+          monto_total: montoTotal,
+          monto_reembolso_80: montoReembolso80,
+          wompi_reference: finalReference,
+          wompi_transaction_id: null,
+          metodo_pago: useBold ? 'BOLD' : 'WOMPI',
+          recordatorio_24h: 0,
+          recordatorio_2h: 0,
+          created_at: createdAt,
+        },
+        origin === 'WhatsApp Bot' ? 'WhatsApp Bot' : 'Web',
+        undefined,
+        { isNew: true }
+      ).catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, 3500)),
+    ]);
 
     return {
       ok: true,
@@ -1123,4 +1167,256 @@ export async function handleWebChatMessage(
     reply = await buildFallbackReply(env, isFirstTurn, ctx.memory);
   }
   return reply;
+}
+
+interface AdminLiveSnapshot {
+  todayYmd: string;
+  todayActiveCount: number;
+  todayCompletedCount: number;
+  todayListSummary: string;
+  pendingCashCount: number;
+  pendingQuotesCount: number;
+  pendingRefundsCount: number;
+  notionConnected: boolean;
+  notionSyncedCount: number;
+  notionLastError: string | null;
+  openHhmm: string;
+  lastStartHhmm: string;
+  closeHhmm: string;
+}
+
+async function loadAdminLiveSnapshot(env: Env): Promise<AdminLiveSnapshot> {
+  const todayYmd = getTodayBogotaYmd();
+  const { dayStartUtc, dayEndUtc } = getBogotaDayUtcBounds(todayYmd);
+
+  const [todayCitasRes, allPendingRes, quotes, notionStatus, scheduleCfg] = await Promise.all([
+    env.DB.prepare(
+      `SELECT c.*, s.nombre AS servicio_nombre
+       FROM citas c
+       LEFT JOIN servicios s ON s.id = c.servicio_id
+       WHERE c.fecha_hora_inicio >= ?1 AND c.fecha_hora_inicio <= ?2
+         AND c.estado NOT IN ('CANCELADA', 'RECHAZADA', 'REEMBOLSADA')
+       ORDER BY c.fecha_hora_inicio ASC`
+    )
+      .bind(dayStartUtc, dayEndUtc)
+      .all<CitaConServicioRow>()
+      .catch(() => ({ results: [] as CitaConServicioRow[] })),
+    env.DB.prepare(
+      `SELECT estado, metodo_pago, wompi_transaction_id
+       FROM citas
+       WHERE estado IN ('PENDIENTE_APROBACION', 'PENDIENTE_PAGO', 'REEMBOLSO_MANUAL_PENDIENTE')`
+    )
+      .all<Pick<CitaRow, 'estado' | 'metodo_pago' | 'wompi_transaction_id'>>()
+      .catch(() => ({ results: [] as Array<Pick<CitaRow, 'estado' | 'metodo_pago' | 'wompi_transaction_id'>> })),
+    listQuotes(env).catch(() => []),
+    getNotionConnectionStatus(env).catch(() => ({
+      connected: false,
+      source: 'none' as const,
+      database_id_masked: '',
+      connected_at: null,
+      last_pull_at: null,
+      synced_count: 0,
+      last_error: null,
+      last_error_at: null,
+    })),
+    readScheduleConfig(env.DB),
+  ]);
+
+  const todayRows = todayCitasRes.results || [];
+  const todayActive = todayRows.filter((c) => !isCompletedCita(c));
+  const todayCompleted = todayRows.filter((c) => isCompletedCita(c));
+  const todayListSummary =
+    todayActive.length > 0
+      ? todayActive
+          .slice(0, 8)
+          .map(
+            (c) =>
+              `- ${formatBogotaDateTimeReadable(c.fecha_hora_inicio)} | ${c.cliente_nombre} | ${c.servicio_nombre || 'Servicio'} (${formatCOP(c.monto_total)}) [${isPendingCashApprovalCita(c) ? 'Por aprobar efectivo' : c.estado}]`
+          )
+          .join('\n')
+      : '- No hay turnos pendientes para hoy.';
+
+  const pendingRows = allPendingRes.results || [];
+  const pendingCashCount = pendingRows.filter((r) => isPendingCashApprovalCita(r)).length;
+  const pendingRefundsCount = pendingRows.filter(
+    (r) => r.estado === 'REEMBOLSO_MANUAL_PENDIENTE'
+  ).length;
+  const pendingQuotesCount = quotes.filter((q) => q.estado === 'PENDIENTE').length;
+
+  return {
+    todayYmd,
+    todayActiveCount: todayActive.length,
+    todayCompletedCount: todayCompleted.length,
+    todayListSummary,
+    pendingCashCount,
+    pendingQuotesCount,
+    pendingRefundsCount,
+    notionConnected: notionStatus.connected,
+    notionSyncedCount: notionStatus.synced_count,
+    notionLastError: notionStatus.last_error,
+    openHhmm: scheduleCfg.open_hhmm,
+    lastStartHhmm: scheduleCfg.last_start_hhmm,
+    closeHhmm: scheduleCfg.close_hhmm,
+  };
+}
+
+function buildAdminGuideFallbackReply(userMessage: string, snap: AdminLiveSnapshot): string {
+  const q = userMessage
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  if (q.includes('notion') || q.includes('calendario')) {
+    return (
+      `🗓️ *Guía rápida de Notion Calendar:*\n\n` +
+      `• Estado actual: *${snap.notionConnected ? 'Conectado' : 'Sin conectar'}* (${snap.notionSyncedCount} citas enlazadas)` +
+      (snap.notionLastError ? `\n• ⚠️ Último aviso técnico: ${snap.notionLastError}` : '') +
+      `\n\n*Pasos sencillos:*\n` +
+      `1️⃣ Toca la pestaña *🗓️ Notion* arriba en tu panel.\n` +
+      `2️⃣ Verifica que en tu base de datos de Notion diste permiso a la integración (*••• → Connections → Spa Superlook*).\n` +
+      `3️⃣ Toca el botón azul *🔄 Sincronizar Agenda Ahora* para subir tus citas activas y traer las que anotaste en Notion.\n` +
+      `4️⃣ Cuando termines una cita y toques *✅ Completar*, esa cita se limpia sola de Notion Calendar y queda guardada en tu historial de *🎟️ Tickets*.`
+    );
+  }
+
+  if (q.includes('completar') || q.includes('termin') || q.includes('limpiar')) {
+    return (
+      `✅ *¿Cómo completar un turno y limpiarlo de Notion?*\n\n` +
+      `1️⃣ Ve a la pestaña *🌅 Turnos* (o *🎟️ Tickets*).\n` +
+      `2️⃣ En la tarjeta de la cita confirmada que ya atendiste, toca el botón verde *✅ Completar*.\n` +
+      `3️⃣ El sistema la quita de tu calendario de Notion automáticamente para que no se llene de citas viejas, la marca como *🏁 COMPLETADA* y mantiene intacto el dinero en tu Caja e historial.`
+    );
+  }
+
+  if (q.includes('horario') || q.includes('noche') || q.includes('hora') || q.includes('limite')) {
+    return (
+      `⏰ *¿Cómo ajustar el límite de horario (para que no agenden tan noche)?*\n\n` +
+      `• Tu horario actual es: apertura *${snap.openHhmm}*, última hora para agendar *${snap.lastStartHhmm}*, cierre máximo *${snap.closeHhmm}*.\n` +
+      `1️⃣ Entra a la pestaña *🌅 Turnos*.\n` +
+      `2️⃣ Arriba verás la cajita *⏰ Horario de Atención y Límite Nocturno*.\n` +
+      `3️⃣ Cambia la *Última hora permitida para agendar* (por ejemplo *16:30* o *17:00*) y toca *💾 Guardar Horario*.\n` +
+      `4️⃣ Desde ese segundo, ni la página web ni el Bot de WhatsApp mostrarán horas más tarde, y cuando alguien reserva una hora, ese bloque desaparece al instante para las demás clientas.`
+    );
+  }
+
+  if (q.includes('efectivo') || q.includes('aprobar')) {
+    return (
+      `💵 *¿Cómo aprobar o rechazar una cita en efectivo?*\n\n` +
+      `Actualmente tienes *${snap.pendingCashCount}* solicitud(es) pendiente(s).\n` +
+      `1️⃣ Toca la pestaña *💵 Efectivo* en tu panel y presiona *✅ Aceptar Pago en Efectivo* o *❌ Rechazar*.\n` +
+      `2️⃣ También puedes hacerlo directo desde tu WhatsApp respondiendo *ACEPTAR EFE-101* o *RECHAZAR EFE-101*.\n` +
+      `3️⃣ Apenas aceptes, el sistema le avisa sola a la clienta por WhatsApp y la sube a Notion.`
+    );
+  }
+
+  if (q.includes('mantenimiento') || q.includes('cotiz')) {
+    return (
+      `💅 *¿Cómo cotizar y agendar un Mantenimiento o Diseño?*\n\n` +
+      `Tienes *${snap.pendingQuotesCount}* cotización(es) pendiente(s).\n` +
+      `1️⃣ Entra a *💅 Cotizaciones*, escribe el valor en pesos y toca *✅ Aprobar Precio y Avisar Clienta*.\n` +
+      `2️⃣ Cuando ya acuerdes día y hora, toca el botón *📅 Agendar Cita Manual con este Valor* (o ve a *🧾 Ingreso / QR* y elige *🛠️ Mantenimiento*) — el sistema llena el nombre y el precio acordado por ti.`
+    );
+  }
+
+  return (
+    `💖 *¡Hola Mamá! Aquí estoy para guiarte paso a paso.*\n\n` +
+    `📊 *Resumen en vivo de hoy (${snap.todayYmd}):*\n` +
+    `• Turnos activos hoy: *${snap.todayActiveCount}* (completados hoy: *${snap.todayCompletedCount}*)\n` +
+    `• Solicitudes en efectivo por aprobar: *${snap.pendingCashCount}*\n` +
+    `• Cotizaciones por responder: *${snap.pendingQuotesCount}*\n` +
+    `• Notion Calendar: *${snap.notionConnected ? 'Conectado' : 'Sin conectar'}*\n` +
+    `• Límite de agendamiento: *${snap.openHhmm} – ${snap.lastStartHhmm}* (cierre *${snap.closeHhmm}*)\n\n` +
+    `Cuéntame con tus palabras qué quieres hacer (por ejemplo: *"¿Cómo completo un turno?"*, *"¿Cómo cambio el límite de horario?"*, *"¿Cómo apruebo efectivo?"*, *"¿Cómo sincronizo Notion?"* o *"¿Qué comandos uso en WhatsApp?"*) y te explico facilito paso a paso 🌸.`
+  );
+}
+
+/**
+ * Bot guía interno e inteligente exclusivo del Panel Privado de Mamá (/panel-mama).
+ * Explica paso a paso con paciencia y en lenguaje cercano cómo usar cada herramienta del panel,
+ * con visión en tiempo real de citas, Notion, cotizaciones y límites de horario.
+ */
+export async function handleAdminGuideChatMessage(
+  env: Env,
+  historyInput: ChatTurn[],
+  userMessage: string
+): Promise<string> {
+  const snapshot = await loadAdminLiveSnapshot(env);
+
+  if (!env.GEMINI_API_KEY) {
+    return buildAdminGuideFallbackReply(userMessage, snapshot);
+  }
+
+  const systemInstruction = `Eres **Superlook Guía Mamá** 💖🌸, la asistente personal inteligente, cálida, paciente y experta que vive DENTRO del Panel Privado (/panel-mama) de **${NOMBRE_OFICIAL_NEGOCIO}**.
+
+TU ÚNICA MISIÓN:
+- Ayudar y enseñar a la dueña del salón ("Mamá") cada vez que tenga una duda, no entienda un botón, quiera aprender a usar una función o quiera saber cómo va su negocio hoy.
+- Habla SIEMPRE en español colombiano cercano, cariñoso, respetuoso y **CERO tecnicismos** (nunca hables de APIs, JSON, cookies, endpoints ni código; usa los nombres exactos de los botones y pestañas que ella ve en pantalla).
+- Da respuestas ordenadas en pasos cortos numerados (1️⃣, 2️⃣, 3️⃣) con emojis claros para que pueda leerlo fácil en el celular.
+- Si pregunta algo que depende de sus datos actuales ("¿qué tengo hoy?", "¿por qué no conecta Notion?", "¿cuál es mi horario límite?"), respóndele usando los DATOS EN VIVO de abajo.
+
+DATOS EN VIVO DEL PANEL EN ESTE MOMENTO (${snapshot.todayYmd}, hora Colombia):
+- Turnos activos hoy: ${snapshot.todayActiveCount} | Turnos completados hoy: ${snapshot.todayCompletedCount}
+- Detalle de turnos activos de hoy:
+${snapshot.todayListSummary}
+- Solicitudes de pago en efectivo esperando aprobación: ${snapshot.pendingCashCount}
+- Cotizaciones (uñas/cabello/mantenimiento) esperando respuesta: ${snapshot.pendingQuotesCount}
+- Reembolsos del 80% pendientes por transferir: ${snapshot.pendingRefundsCount}
+- Estado de Notion Calendar: ${snapshot.notionConnected ? `Conectado (${snapshot.notionSyncedCount} citas enlazadas)` : 'NO conectado todavía'}${snapshot.notionLastError ? ` | ⚠️ Último aviso de error en Notion: "${snapshot.notionLastError}"` : ' | Sin errores recientes'}
+- Horario configurado para agendamientos: Apertura ${snapshot.openHhmm} · Última hora para iniciar cita (límite nocturno) ${snapshot.lastStartHhmm} · Cierre máximo ${snapshot.closeHhmm}
+
+MAPA COMPLETO DE TODAS LAS FUNCIONES DEL PANEL DE MAMÁ (/panel-mama):
+1. **📸 Escáner IA**: Sube o toma foto a una hoja de la agenda física escrita a mano. La IA lee los nombres, fechas y horas, te deja corregir lo que necesites y con un botón sube todo a la página y a Notion.
+2. **🗓️ Notion**: Conecta tu base de datos de Notion Calendar pegando tu Token y el enlace. Botón *🔄 Sincronizar Agenda Ahora* sube las citas activas y trae las que anotaste directo en Notion. Si Notion marca un error 404, recuerda ir a la base de datos en Notion → 3 puntos (•••) → Connections → agregar "Spa Superlook".
+3. **💵 Efectivo**: Aquí llegan las clientas que pidieron pagar en efectivo. Tienes botón *✅ Aceptar Pago en Efectivo* y *❌ Rechazar y Liberar Turno*. También puedes aprobar desde tu WhatsApp escribiendo \`ACEPTAR EFE-101\` o \`RECHAZAR EFE-101\`.
+4. **💅 Cotizaciones**: Aquí llegan las solicitudes de diseño (con foto) y de **Mantenimiento** (donde la clienta ya especificó para qué es el mantenimiento). Escribes el precio acordado y tocas *✅ Aprobar Precio y Avisar Clienta*. Luego puedes tocar *📅 Agendar Cita Manual con este Valor* para rellenar la cita en 1 toque.
+5. **🌅 Turnos (y Horario Límite)**:
+   - Arriba tienes la cajita **⏰ Horario de Atención y Límite Nocturno** donde puedes cambiar a qué hora abres, cuál es la **última hora permitida para agendar** (para que nadie agende tan tarde en la noche) y a qué hora cierras. Apenas guardas, la página web y el bot aplican el nuevo límite de inmediato.
+   - Cuando una clienta agenda a cierta hora, ese espacio se bloquea al instante (confirmadas para siempre, pago en línea 20 min mientras pagan y se cancelan solas si no pagan en 6 horas, efectivo 2 horas mientras apruebas).
+   - En cada turno confirmado tienes el botón verde **✅ Completar**: al tocarlo, la cita se limpia automáticamente de tu calendario de Notion (para mantenerlo limpio) y queda guardada únicamente como registro histórico (*🏁 COMPLETADA*) sin perder el dinero en tus métricas ni en Caja.
+6. **🧾 Ingreso / QR (Cita Manual)**: Para anotar citas que te pidieron por fuera o presenciales (Efectivo, QR, Transferencia o Bold). Incluye el servicio **🛠️ Mantenimiento** donde escribes el valor acordado en la cotización (o lo jalas directo de una cotización aprobada).
+7. **💬 Chats**: Muestra las conversaciones del Bot de WhatsApp Business (+57 312 459 7896). Puedes pausar/reactivar el bot en un chat, responder como Spa Superlook o tocar *🧹 Reiniciar* para empezar un chat desde cero.
+8. **🎟️ Tickets**: Historial completo de todas las citas (incluidas las *🏁 COMPLETADAS* que se limpiaron de Notion, canceladas y reembolsos del 80% / retención 20%). Puedes filtrar por *🏁 Completadas (Historial)* cuando quieras revisar registros pasados.
+9. **✨ Servicios**: Crea nuevos servicios, cambia precios o duraciones, o pausa los que no ofreces temporalmente.
+10. **WhatsApp Personal de Mamá (+57 310 231 9617)**: Al escribirle al bot (+57 312 459 7896) SIEMPRE responde en modo Asistente Privado de Mamá. Puedes escribir natural ("qué citas tengo hoy", "qué tengo mañana", "esta semana", "caja", "pendientes") o comandos rápidos (\`MENU\`, \`HOY\`, \`MAÑANA\`, \`CAJA\`, \`ACEPTAR EFE-101\`, \`PRECIO COT-101 85000\`, \`REINICIAR\`). Si quieres probar cómo le responde a una clienta, escribe \`PROBAR BOT Hola\`.
+11. **Sesión Recordada**: Al iniciar sesión con la casilla marcada, el panel te recuerda 30 días en tu celular de forma segura para que no tengas que escribir la clave cada vez.
+
+REGLAS DE RESPUESTA:
+- Sé muy amable, clara y concisa (máximo ~180 palabras salvo que te pida un tutorial completo).
+- Nunca inventes botones que no existen en el mapa de arriba.
+- Al final, si ayuda, ofrece un siguiente pasito breve ("¿Quieres que te explique también cómo...?").`;
+
+  const sanitizedHistory: ChatTurn[] = (Array.isArray(historyInput) ? historyInput : [])
+    .slice(-12)
+    .map((t) => ({
+      role: t.role === 'model' ? 'model' : 'user',
+      text: String(t.text || '').slice(0, 1200),
+    }));
+
+  sanitizedHistory.push({
+    role: 'user',
+    text: String(userMessage || '').slice(0, 1200),
+  });
+
+  const contents = sanitizedHistory.map((turn) => ({
+    role: turn.role,
+    parts: [{ text: turn.text }],
+  }));
+
+  try {
+    const json = await callGeminiWithFallback(env.GEMINI_API_KEY, {
+      systemInstruction: { parts: [{ text: systemInstruction }] },
+      contents,
+    });
+    const textReply = (json?.candidates?.[0]?.content?.parts || [])
+      .map((p) => p.text || '')
+      .join('\n')
+      .trim();
+    if (textReply) {
+      return textReply;
+    }
+  } catch (err) {
+    console.error('Error en Bot Guía Mamá:', err);
+  }
+
+  return buildAdminGuideFallbackReply(userMessage, snapshot);
 }

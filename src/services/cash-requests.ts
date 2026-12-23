@@ -241,7 +241,7 @@ export async function dispatchCashRequestNotifications(
   await Promise.allSettled([
     notifyAdminPhonesText(env, adminMsg),
     sendWhatsAppText(env, cleanPhone, clientMsg),
-    syncCitaToNotion(env, citaForNotion, 'Web'),
+    syncCitaToNotion(env, citaForNotion, 'Web', undefined, { isNew: true }),
   ]);
 }
 
