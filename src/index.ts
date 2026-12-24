@@ -207,7 +207,7 @@ app.get('/api/info', async (c) => {
 });
 
 // Endpoint para Cron Jobs en Vercel (/api/cron/reminders) o ejecución manual autenticada
-app.get('/api/cron/reminders', async (c) => {
+app.on(['GET', 'POST'], '/api/cron/reminders', async (c) => {
   const authHeader = c.req.header('Authorization') || '';
   const cronSecret = (c.env.CRON_SECRET || c.env.ADMIN_DASHBOARD_SECRET || '').trim();
   const isAdmin = await isValidAdminRequest(c);
