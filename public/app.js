@@ -4,26 +4,45 @@
 
 const API_BASE = window.SUPERLOOK_API_BASE || '';
 
+const DEPOSIT_MIN_TOTAL_COP = 40000;
+const DEPOSIT_PERCENT = 0.30;
+const DEPOSIT_MIN_AMOUNT_COP = 15000;
+
 const state = {
   servicios: [],
   selectedCategoria: 'Todas',
   searchQuery: '',
   selectedServicioId: null,
+  selectedServicioIds: [],
   selectedFecha: '',
   selectedHora: '',
   selectedPaymentMethod: 'BOLD',
-  scheduleConfig: { open_hhmm: '08:00', last_start_hhmm: '17:00', close_hhmm: '18:00' },
+  selectedModalidadPago: 'TOTAL', // 'TOTAL' | 'ABONO_30'
+  scheduleConfig: {
+    open_hhmm: '08:00',
+    last_start_hhmm: '17:00',
+    close_hhmm: '18:00',
+    closed_weekdays: [],
+    lunch_enabled: false,
+    lunch_start_hhmm: '12:30',
+    lunch_end_hhmm: '13:30',
+  },
+  schedClosedWeekdaysDraft: [],
   availabilityCache: new Map(), // fechaYmd -> { fetchedAt, busyBlocks, scheduleConfig }
   slotsAbortController: null,
   notionConfigured: false,
-  adminToken: sessionStorage.getItem('superlook_admin_token') || '',
+  adminToken: '', // Sesión segura vía cookie HttpOnly ('COOKIE_SESSION' cuando está activa)
   adminCitas: [],
   adminServicios: [],
   adminExpenses: [],
   adminChats: [],
   adminQuotes: [],
+  adminClientas: [],
+  adminBloqueos: [],
   ocrDrafts: [],
+  quotePhotoData: null, // { image_base64, mime_type, foto_preview_data_url }
   lastAdminChatsHash: '',
+  lastAdminChatsUpdatedAt: '',
   chatPollingTimer: null,
   webChatHistory: [],
   adminGuideHistory: [],
@@ -33,10 +52,83 @@ const state = {
   adminActiveSection: 'inicio',
 };
 
-function getAdminAuthHeaders(extraHeaders = {}) {
-  if (state.adminToken && state.adminToken !== 'COOKIE_SESSION') {
-    return { ...extraHeaders, Authorization: `Bearer ${state.adminToken}` };
+// Limpiar cualquier token legado en sessionStorage por seguridad XSS
+try {
+  sessionStorage.removeItem('superlook_admin_token');
+} catch {}
+
+function calculateDepositCopLocal(totalCop) {
+  const safeTotal = Math.round(Number(totalCop) || 0);
+  if (safeTotal < DEPOSIT_MIN_TOTAL_COP) return safeTotal;
+  return Math.min(safeTotal, Math.max(DEPOSIT_MIN_AMOUNT_COP, Math.round(safeTotal * DEPOSIT_PERCENT)));
+}
+
+function getSelectedBookingServices() {
+  const ids =
+    Array.isArray(state.selectedServicioIds) && state.selectedServicioIds.length > 0
+      ? state.selectedServicioIds
+      : state.selectedServicioId
+        ? [Number(state.selectedServicioId)]
+        : [];
+  const picked = [];
+  ids.forEach((id) => {
+    const srv = state.servicios.find((s) => Number(s.id) === Number(id));
+    if (srv && !picked.some((p) => Number(p.id) === Number(srv.id))) {
+      picked.push(srv);
+    }
+  });
+  return picked;
+}
+
+function getSelectedBookingTotals() {
+  const picked = getSelectedBookingServices();
+  const totalCop = picked.reduce((acc, s) => acc + Number(s.precio_cop || 0), 0);
+  const totalDurationMin = picked.reduce((acc, s) => acc + Number(s.duracion_minutos || 60), 0) || 60;
+  const label = picked.map((s) => s.nombre).join(' + ') || 'Servicio';
+  const canUseDeposit = totalCop >= DEPOSIT_MIN_TOTAL_COP;
+  const isDeposit =
+    canUseDeposit &&
+    state.selectedPaymentMethod !== 'EFECTIVO' &&
+    state.selectedModalidadPago === 'ABONO_30';
+  const onlineAmountCop = isDeposit ? calculateDepositCopLocal(totalCop) : totalCop;
+  const saldoPendienteCop = Math.max(0, totalCop - onlineAmountCop);
+  return {
+    picked,
+    ids: picked.map((s) => Number(s.id)),
+    totalCop,
+    totalDurationMin,
+    label,
+    canUseDeposit,
+    isDeposit,
+    onlineAmountCop,
+    saldoPendienteCop,
+  };
+}
+
+function getCitaPaidAmount(c) {
+  if (!c) return 0;
+  if (typeof c.monto_pagado_real === 'number') return Math.max(0, c.monto_pagado_real);
+  if (c.estado === 'CONFIRMADA') {
+    const tx = String(c.wompi_transaction_id || '');
+    const isUnpaidCash =
+      tx.startsWith('EFECTIVO_APROBADO') ||
+      tx === 'NOTION-MANUAL' ||
+      tx.includes('EFECTIVO_SOLICITADO');
+    return c.completada || !isUnpaidCash ? Number(c.monto_total || 0) : 0;
   }
+  return 0;
+}
+
+function getCitaBalanceAmount(c) {
+  if (!c) return 0;
+  if (typeof c.saldo_pendiente_real === 'number') return Math.max(0, c.saldo_pendiente_real);
+  if (c.estado === 'CONFIRMADA' && !c.completada) {
+    return Math.max(0, Number(c.monto_total || 0) - getCitaPaidAmount(c));
+  }
+  return 0;
+}
+
+function getAdminAuthHeaders(extraHeaders = {}) {
   return { ...extraHeaders };
 }
 
@@ -112,7 +204,9 @@ function escapeHtml(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/`/g, '&#96;');
 }
 
 function getTodayBogotaYmd() {
@@ -400,29 +494,105 @@ function renderServiceSelect() {
     `
     )
     .join('');
+
+  if (state.selectedServicioId && state.selectedServicioIds.length === 0) {
+    state.selectedServicioIds = [Number(state.selectedServicioId)];
+  }
+  renderComboBuilder();
+}
+
+function renderComboBuilder() {
+  const chipsEl = document.getElementById('selectedComboList');
+  const addSel = document.getElementById('comboAddServiceSelect');
+  const picked = getSelectedBookingServices();
+
+  if (chipsEl) {
+    if (picked.length <= 1) {
+      chipsEl.innerHTML = '';
+    } else {
+      chipsEl.innerHTML = picked
+        .map(
+          (s, idx) => `
+          <span class="combo-chip">
+            ${escapeHtml(s.nombre)} · ${formatCOP(s.precio_cop)} (${s.duracion_minutos}m)
+            ${idx > 0 ? `<button type="button" class="combo-chip-remove" onclick="removeComboService(${s.id})" aria-label="Quitar ${escapeHtml(s.nombre)}">×</button>` : ''}
+          </span>
+        `
+        )
+        .join('');
+    }
+  }
+
+  if (addSel) {
+    const pickedIds = new Set(picked.map((p) => Number(p.id)));
+    const remaining = state.servicios.filter((s) => !pickedIds.has(Number(s.id)));
+    addSel.disabled = picked.length >= 4 || remaining.length === 0;
+    addSel.innerHTML =
+      picked.length >= 4
+        ? `<option value="">Máximo 4 servicios en combo</option>`
+        : `<option value="">➕ Combinar con otro servicio (opcional, máx. 4)...</option>` +
+          remaining
+            .map(
+              (s) =>
+                `<option value="${s.id}">[${escapeHtml(s.categoria || 'General')}] ${escapeHtml(s.nombre)} — ${formatCOP(s.precio_cop)} (${s.duracion_minutos}m)</option>`
+            )
+            .join('');
+  }
+}
+
+async function addComboServiceFromSelect() {
+  const addSel = document.getElementById('comboAddServiceSelect');
+  const id = Number(addSel?.value || 0);
+  if (!id) return;
+  if (state.selectedServicioIds.length >= 4) {
+    alert('Puedes combinar máximo 4 servicios por cita.');
+    return;
+  }
+  if (state.selectedServicioIds.length === 0 && state.selectedServicioId) {
+    state.selectedServicioIds = [Number(state.selectedServicioId)];
+  }
+  if (!state.selectedServicioIds.includes(id)) {
+    state.selectedServicioIds.push(id);
+  }
+  if (addSel) addSel.value = '';
+  renderComboBuilder();
+  updateSelectedServiceIndicators();
+  updateFinancialBreakdown();
+  await loadAvailableSlots({ forceRefresh: false });
+}
+
+async function removeComboService(id) {
+  state.selectedServicioIds = state.selectedServicioIds.filter((x) => Number(x) !== Number(id));
+  if (state.selectedServicioIds.length === 0 && state.selectedServicioId) {
+    state.selectedServicioIds = [Number(state.selectedServicioId)];
+  }
+  renderComboBuilder();
+  updateSelectedServiceIndicators();
+  updateFinancialBreakdown();
+  await loadAvailableSlots({ forceRefresh: false });
 }
 
 function updateSelectedServiceIndicators() {
-  const srv = state.servicios.find((s) => Number(s.id) === Number(state.selectedServicioId));
+  const totals = getSelectedBookingTotals();
   const banner = document.getElementById('selectedServiceSummary');
-  if (banner && srv) {
+  if (banner && totals.picked.length > 0) {
     banner.classList.remove('hidden');
     banner.innerHTML = `
       <div>
-        <div style="font-size:0.68rem; text-transform:uppercase; font-weight:800; color:var(--neutral-500);">Tratamiento listo para agendar</div>
-        <strong>${escapeHtml(srv.nombre)}</strong> · ⏱️ ${srv.duracion_minutos} min
+        <div style="font-size:0.68rem; text-transform:uppercase; font-weight:800; color:var(--neutral-500);">${totals.picked.length > 1 ? `Combo de ${totals.picked.length} servicios listo` : 'Tratamiento listo para agendar'}</div>
+        <strong>${escapeHtml(totals.label)}</strong> · ⏱️ ${totals.totalDurationMin} min
       </div>
-      <strong style="font-size:1rem; white-space:nowrap;">${formatCOP(srv.precio_cop)}</strong>
+      <strong style="font-size:1rem; white-space:nowrap;">${formatCOP(totals.totalCop)}</strong>
     `;
   }
   updateMobileSelectedBar();
 }
 
 function updateMobileSelectedBar() {
-  const srv = state.servicios.find((s) => Number(s.id) === Number(state.selectedServicioId));
+  const totals = getSelectedBookingTotals();
   const nameEl = document.getElementById('msbServiceName');
-  if (nameEl && srv) {
-    nameEl.textContent = `${srv.nombre} · ${formatCOP(srv.precio_cop)}`;
+  if (nameEl && totals.picked.length > 0) {
+    nameEl.textContent = `${totals.label} · ${formatCOP(totals.totalCop)}`;
   }
 }
 
@@ -439,12 +609,15 @@ function syncSelectedCardClassesInDom(selectedId) {
 }
 
 async function chooseService(id, options = {}) {
-  state.selectedServicioId = Number(id);
+  const numId = Number(id);
+  state.selectedServicioId = numId;
+  const extras = state.selectedServicioIds.filter((x) => Number(x) !== numId).slice(0, 3);
+  state.selectedServicioIds = [numId, ...extras];
   const selectEl = document.getElementById('selectServicio');
-  if (selectEl) selectEl.value = String(id);
+  if (selectEl) selectEl.value = String(numId);
 
-  // Actualizar solo clases en el DOM (SIN destruir ni re-animar las 21 tarjetas)
   syncSelectedCardClassesInDom(state.selectedServicioId);
+  renderComboBuilder();
   updateSelectedServiceIndicators();
   updateFinancialBreakdown();
 
@@ -455,18 +628,24 @@ async function chooseService(id, options = {}) {
     banner.classList.add('pulse-highlight');
   }
 
-  // En móvil/tablet llevar directo al formulario de fecha y turno al tocar un servicio
   if (options.scrollToForm && window.innerWidth <= 960) {
     scrollToBookingForm();
   }
 
-  // Recalcular horarios al instante desde caché (0 ms) o consultar si la fecha no está en caché
   await loadAvailableSlots({ forceRefresh: false });
 }
 
 async function onServiceSelectChange() {
   const val = Number(document.getElementById('selectServicio').value);
   await chooseService(val, { scrollToForm: false });
+}
+
+function selectBookingModalidadPago(modalidad) {
+  state.selectedModalidadPago = modalidad === 'ABONO_30' ? 'ABONO_30' : 'TOTAL';
+  document.querySelectorAll('#depositModeToggle .deposit-pill').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.modalidad === state.selectedModalidadPago);
+  });
+  updateFinancialBreakdown();
 }
 
 function selectBookingPaymentMethod(method) {
@@ -482,30 +661,65 @@ function selectBookingPaymentMethod(method) {
   const isCash = normalized === 'EFECTIVO';
   document.getElementById('breakdownOnlineSection')?.classList.toggle('hidden', isCash);
   document.getElementById('breakdownCashSection')?.classList.toggle('hidden', !isCash);
+  updateFinancialBreakdown();
+}
+
+function updateFinancialBreakdown() {
+  const totals = getSelectedBookingTotals();
+  const isCash = state.selectedPaymentMethod === 'EFECTIVO';
+  const toggleEl = document.getElementById('depositModeToggle');
+  if (toggleEl) {
+    toggleEl.classList.toggle('hidden', isCash || !totals.canUseDeposit);
+  }
+  if (!totals.canUseDeposit && state.selectedModalidadPago === 'ABONO_30') {
+    state.selectedModalidadPago = 'TOTAL';
+  }
+  document.querySelectorAll('#depositModeToggle .deposit-pill').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.modalidad === state.selectedModalidadPago);
+  });
+
+  const refundBase = totals.isDeposit ? totals.onlineAmountCop : totals.totalCop;
+  const reembolso80 = Math.round(refundBase * 0.8);
+  const retencion20 = refundBase - reembolso80;
+
+  const elTotalTitle = document.getElementById('lblTotalTitle');
+  const elTotal = document.getElementById('lblTotal100');
+  const rowAbono = document.getElementById('rowAbonoHoy');
+  const rowSaldo = document.getElementById('rowSaldoSalon');
+  const elAbono = document.getElementById('lblAbonoHoy');
+  const elSaldo = document.getElementById('lblSaldoSalon');
+  const elRet = document.getElementById('lblRetencion20');
+  const elReemb = document.getElementById('lblReembolso80');
+  const elCash = document.getElementById('lblCashTotal');
+  const noteEl = document.getElementById('onlinePolicyNote');
+
+  if (elTotalTitle) {
+    elTotalTitle.textContent = totals.isDeposit
+      ? 'Valor total del servicio:'
+      : 'Valor de la reserva (100% anticipado):';
+  }
+  if (elTotal) elTotal.textContent = formatCOP(totals.totalCop);
+  if (rowAbono) rowAbono.classList.toggle('hidden', !totals.isDeposit);
+  if (rowSaldo) rowSaldo.classList.toggle('hidden', !totals.isDeposit);
+  if (elAbono) elAbono.textContent = formatCOP(totals.onlineAmountCop);
+  if (elSaldo) elSaldo.textContent = formatCOP(totals.saldoPendienteCop);
+  if (elRet) elRet.textContent = formatCOP(retencion20);
+  if (elReemb) elReemb.textContent = formatCOP(reembolso80);
+  if (elCash) elCash.textContent = formatCOP(totals.totalCop);
+  if (noteEl) {
+    noteEl.textContent = totals.isDeposit
+      ? `💰 Hoy pagas solo el abono del 30% (${formatCOP(totals.onlineAmountCop)}) y el saldo (${formatCOP(totals.saldoPendienteCop)}) lo pagas en el salón. Política: cancelación reembolsa el 80% y retiene el 20% sobre lo pagado.`
+      : '🚀 Al confirmar te redirigimos directo a la pasarela desde esta página. Política Spa Superlook: toda cancelación reembolsa el 80% y retiene el 20% sobre el valor pagado.';
+  }
 
   const submitBtn = document.getElementById('btnSubmitBooking');
   if (submitBtn && !submitBtn.disabled) {
     submitBtn.innerHTML = isCash
       ? '<span>💵 Solicitar Reserva con Pago en Efectivo</span>'
-      : '<span>💳 Confirmar Turno e Ir Directo al Pago</span>';
+      : totals.isDeposit
+        ? `<span>💰 Apartar con Abono (${formatCOP(totals.onlineAmountCop)})</span>`
+        : '<span>💳 Confirmar Turno e Ir Directo al Pago</span>';
   }
-}
-
-function updateFinancialBreakdown() {
-  const srv = state.servicios.find((s) => Number(s.id) === Number(state.selectedServicioId));
-  const precio = srv ? srv.precio_cop : 0;
-  const reembolso80 = Math.round(precio * 0.8);
-  const retencion20 = precio - reembolso80;
-
-  const elTotal = document.getElementById('lblTotal100');
-  const elRet = document.getElementById('lblRetencion20');
-  const elReemb = document.getElementById('lblReembolso80');
-  const elCash = document.getElementById('lblCashTotal');
-
-  if (elTotal) elTotal.textContent = formatCOP(precio);
-  if (elRet) elRet.textContent = formatCOP(retencion20);
-  if (elReemb) elReemb.textContent = formatCOP(reembolso80);
-  if (elCash) elCash.textContent = formatCOP(precio);
 }
 
 function computeSlotsLocally(fechaYmd, duracionMinutos, busyBlocks, scheduleCfg) {
@@ -516,9 +730,19 @@ function computeSlotsLocally(fechaYmd, duracionMinutos, busyBlocks, scheduleCfg)
   const minStartMs = fechaYmd === todayBogota ? nowMs + 15 * 60 * 1000 : 0;
 
   const cfg = scheduleCfg || state.scheduleConfig || {};
+  const closedWeekdays = Array.isArray(cfg.closed_weekdays) ? cfg.closed_weekdays.map(Number) : [];
+  const dayAnchor = new Date(`${fechaYmd}T12:00:00-05:00`);
+  if (!Number.isNaN(dayAnchor.getTime())) {
+    const wd = new Date(dayAnchor.getTime() - 5 * 60 * 60 * 1000).getUTCDay();
+    if (closedWeekdays.includes(wd)) return [];
+  }
+
   const openMin = parseHhmmToMinLocal(cfg.open_hhmm, 8 * 60);
   const closeMin = parseHhmmToMinLocal(cfg.close_hhmm, 18 * 60);
   const lastStartMin = Math.min(closeMin, parseHhmmToMinLocal(cfg.last_start_hhmm, 17 * 60));
+  const lunchEnabled = Boolean(cfg.lunch_enabled);
+  const lunchStartMin = parseHhmmToMinLocal(cfg.lunch_start_hhmm, 12 * 60 + 30);
+  const lunchEndMin = parseHhmmToMinLocal(cfg.lunch_end_hhmm, 13 * 60 + 30);
 
   const intervals = (busyBlocks || [])
     .map((b) => ({
@@ -529,6 +753,7 @@ function computeSlotsLocally(fechaYmd, duracionMinutos, busyBlocks, scheduleCfg)
 
   const slots = [];
   for (let mins = openMin; mins <= lastStartMin && mins + safeDur <= closeMin; mins += 30) {
+    if (lunchEnabled && mins < lunchEndMin && mins + safeDur > lunchStartMin) continue;
     const hh = String(Math.floor(mins / 60)).padStart(2, '0');
     const mm = String(mins % 60).padStart(2, '0');
     const slotStartMs = new Date(`${fechaYmd}T${hh}:${mm}:00-05:00`).getTime();
@@ -546,7 +771,7 @@ function renderTimeSlots(horarios) {
   if (!slotsContainer) return;
 
   if (!horarios || horarios.length === 0) {
-    slotsContainer.innerHTML = `<div class="empty-state">No hay turnos libres para esta fecha con esta duración. Prueba seleccionando otro día.</div>`;
+    slotsContainer.innerHTML = `<div class="empty-state">No hay turnos libres para esta fecha con esta duración (puede ser día cerrado o sin cupos). Prueba otro día.</div>`;
     return;
   }
 
@@ -573,15 +798,14 @@ async function loadAvailableSlots(options = {}) {
   const slotsContainer = document.getElementById('slotsContainer');
   if (!slotsContainer) return;
 
-  if (!fecha || !state.selectedServicioId) {
+  const totals = getSelectedBookingTotals();
+  if (!fecha || totals.ids.length === 0) {
     slotsContainer.innerHTML = `<div class="empty-state">Selecciona un servicio y una fecha.</div>`;
     return;
   }
 
-  const srv = state.servicios.find((s) => Number(s.id) === Number(state.selectedServicioId));
-  const duracionMin = srv?.duracion_minutos || 60;
+  const duracionMin = totals.totalDurationMin;
 
-  // Caché instantánea (0 ms) al cambiar de servicio en la misma fecha
   const cached = state.availabilityCache.get(fecha);
   if (!forceRefresh && cached && Date.now() - cached.fetchedAt < AVAILABILITY_CACHE_TTL_MS) {
     const localSlots = computeSlotsLocally(fecha, duracionMin, cached.busyBlocks, cached.scheduleConfig);
@@ -589,7 +813,6 @@ async function loadAvailableSlots(options = {}) {
     return;
   }
 
-  // Cancelar cualquier consulta anterior en vuelo para evitar cuelgues o respuestas cruzadas
   if (state.slotsAbortController) {
     state.slotsAbortController.abort();
   }
@@ -599,8 +822,12 @@ async function loadAvailableSlots(options = {}) {
   slotsContainer.innerHTML = `<div class="loading-box">Consultando horarios disponibles...</div>`;
 
   try {
+    const qs =
+      totals.ids.length > 1
+        ? `fecha=${encodeURIComponent(fecha)}&servicio_ids=${encodeURIComponent(totals.ids.join(','))}`
+        : `fecha=${encodeURIComponent(fecha)}&servicio_id=${encodeURIComponent(totals.ids[0])}`;
     const { res, data } = await fetchJsonSafe(
-      `${API_BASE}/api/disponibilidad?fecha=${encodeURIComponent(fecha)}&servicio_id=${encodeURIComponent(state.selectedServicioId)}`,
+      `${API_BASE}/api/disponibilidad?${qs}`,
       { signal: controller.signal },
       8500
     );
@@ -655,11 +882,20 @@ async function handleBookingSubmit(event) {
     return;
   }
 
+  const termsChk = document.getElementById('chkBookingTerms');
+  if (termsChk && !termsChk.checked) {
+    alert('Por favor acepta la política de privacidad y cancelación 80%/20% para continuar.');
+    termsChk.focus();
+    return;
+  }
+
+  const totals = getSelectedBookingTotals();
   const nombre = document.getElementById('inputNombre').value.trim();
   const telefono = document.getElementById('inputTelefono').value.trim();
   const fecha = document.getElementById('inputFecha').value;
   const metodoPago = (document.getElementById('selectPasarela')?.value || state.selectedPaymentMethod || 'BOLD').toUpperCase();
   const isCash = metodoPago === 'EFECTIVO';
+  const modalidadPago = !isCash && totals.isDeposit ? 'ABONO_30' : 'TOTAL';
   const fechaHoraInicio = `${fecha}T${state.selectedHora}:00-05:00`;
 
   submitBtn.disabled = true;
@@ -677,9 +913,12 @@ async function handleBookingSubmit(event) {
         body: JSON.stringify({
           cliente_nombre: nombre,
           cliente_telefono: telefono,
-          servicio_id: Number(state.selectedServicioId),
+          servicio_id: Number(totals.ids[0] || state.selectedServicioId),
+          servicio_ids: totals.ids,
           fecha_hora_inicio: fechaHoraInicio,
           metodo_pago: metodoPago,
+          modalidad_pago: modalidadPago,
+          terminos_aceptados: true,
         }),
       },
       12000
@@ -689,7 +928,6 @@ async function handleBookingSubmit(event) {
       throw new Error(data.error || 'No se pudo crear la reserva.');
     }
 
-    // Invalidar caché del día para futuras consultas
     state.availabilityCache.delete(fecha);
 
     const cita = data.cita;
@@ -702,7 +940,6 @@ async function handleBookingSubmit(event) {
       localStorage.setItem('superlook_last_ticket_url', manageUrl);
     } catch {}
 
-    // FLUJO 1: SOLICITUD DE PAGO EN EFECTIVO (ESPERA APROBACIÓN DE MAMÁ)
     if (data.requiere_aprobacion || data.gateway === 'EFECTIVO') {
       resultBox.classList.remove('hidden');
       resultBox.innerHTML = `
@@ -725,9 +962,10 @@ async function handleBookingSubmit(event) {
       return;
     }
 
-    // FLUJO 2: PAGO EN LÍNEA DIRECTO DESDE LA WEB (REDIRECCIÓN INMEDIATA SIN ESPERAR NADA)
     const gatewayLabel = data.gateway === 'WOMPI' ? 'Wompi' : 'Bold';
     const hasPaymentLink = Boolean(data.payment_link && data.payment_link.startsWith('https://'));
+    const payToday = Number(data.monto_online_cop || cita.monto_online_esperado || cita.monto_total);
+    const saldoSalon = Number(data.saldo_pendiente_cop || cita.saldo_pendiente_real || 0);
 
     resultBox.classList.remove('hidden');
     resultBox.innerHTML = `
@@ -736,11 +974,12 @@ async function handleBookingSubmit(event) {
       <div style="margin-bottom:0.75rem; font-size:0.83rem;">
         <div>• <strong>Servicio:</strong> ${escapeHtml(cita.servicio_nombre)}</div>
         <div>• <strong>Fecha/Hora:</strong> ${escapeHtml(formatDateTimeLocal(cita.fecha_hora_inicio))}</div>
-        <div>• <strong>Total a pagar (100%):</strong> ${formatCOP(cita.monto_total)}</div>
+        <div>• <strong>Pago hoy (${data.modalidad_pago === 'ABONO_30' ? 'Abono 30%' : '100%'}):</strong> ${formatCOP(payToday)}</div>
+        ${saldoSalon > 0 ? `<div>• <strong>Saldo en el salón:</strong> ${formatCOP(saldoSalon)}</div>` : ''}
       </div>
       <div style="display:flex; gap:0.6rem; flex-wrap:wrap;">
         <a href="${escapeHtml(data.payment_link)}" class="btn btn-primary btn-animated">
-          💳 Pagar Ahora en ${escapeHtml(gatewayLabel)} (${formatCOP(cita.monto_total)})
+          💳 Pagar Ahora en ${escapeHtml(gatewayLabel)} (${formatCOP(payToday)})
         </a>
         <button type="button" class="btn btn-secondary" onclick="openPrivateCitaView('${escapeHtml(cita.id)}', '${escapeHtml(token)}')">
           🎟️ Ver Mi Ticket
@@ -796,14 +1035,25 @@ async function fetchAndRenderPrivateCita(citaId, token) {
 
     const c = data.cita;
     const isPendingCash = c.estado === 'PENDIENTE_APROBACION' || Boolean(c.es_solicitud_efectivo);
-    const canCancel =
-      c.estado === 'CONFIRMADA' || c.estado === 'PENDIENTE_PAGO' || isPendingCash;
-    const isPaidConfirmed =
-      c.estado === 'CONFIRMADA' &&
-      !String(c.wompi_transaction_id || '').startsWith('EFECTIVO_APROBADO') &&
-      String(c.wompi_transaction_id || '') !== 'NOTION-MANUAL';
-
-    const statusDisplay = isPendingCash ? '⏳ POR APROBAR (EFECTIVO)' : c.estado;
+    const isCompleted = Boolean(c.completada);
+    const isTerminal =
+      isCompleted ||
+      c.estado === 'CANCELADA' ||
+      c.estado === 'RECHAZADA' ||
+      c.estado === 'REEMBOLSADA' ||
+      c.estado === 'REEMBOLSO_MANUAL_PENDIENTE';
+    const canCancel = typeof c.can_client_cancel === 'boolean' ? c.can_client_cancel : !isTerminal;
+    const canReschedule = typeof c.can_client_reschedule === 'boolean' ? c.can_client_reschedule : false;
+    const paidAmount = getCitaPaidAmount(c);
+    const balanceAmount = getCitaBalanceAmount(c);
+    const isPaidConfirmed = c.estado === 'CONFIRMADA' && paidAmount > 0;
+    const statusDisplay = isCompleted
+      ? '🏁 COMPLETADA'
+      : isPendingCash
+        ? '⏳ POR APROBAR (EFECTIVO)'
+        : c.estado;
+    const comboList = Array.isArray(c.combo_servicios) ? c.combo_servicios : [];
+    const curStartYmd = getBogotaHourAndYmd(c.fecha_hora_inicio).ymd || getTodayBogotaYmd();
 
     container.innerHTML = `
       <div class="cita-card">
@@ -812,14 +1062,16 @@ async function fetchAndRenderPrivateCita(citaId, token) {
             <strong>Reserva #${escapeHtml(c.wompi_reference || c.id.slice(0, 8).toUpperCase())}</strong>
             <div style="font-size:0.78rem; color:#687082;">ID completo: <code>${escapeHtml(c.id)}</code></div>
           </div>
-          <span class="status-badge status-${escapeHtml(isPendingCash ? 'PENDIENTE_APROBACION' : c.estado)}">${escapeHtml(statusDisplay)}</span>
+          <span class="status-badge status-${escapeHtml(isCompleted ? 'COMPLETADA' : isPendingCash ? 'PENDIENTE_APROBACION' : c.estado)}">${escapeHtml(statusDisplay)}</span>
         </div>
 
         <div style="margin: 0.75rem 0; font-size:0.88rem; display:grid; gap:0.35rem;">
           <div>👤 <strong>Clienta:</strong> ${escapeHtml(c.cliente_nombre)} (${escapeHtml(c.cliente_telefono)})</div>
           <div>💇‍♀️ <strong>Servicio:</strong> ${escapeHtml(c.servicio_nombre || 'Servicio')}</div>
+          ${comboList.length > 1 ? `<div style="font-size:0.8rem; color:var(--neutral-500);">✨ Incluye: ${comboList.map((s) => escapeHtml(s.nombre)).join(' + ')}</div>` : ''}
           <div>🗓️ <strong>Fecha y Hora:</strong> ${escapeHtml(formatDateTimeLocal(c.fecha_hora_inicio))}</div>
-          <div>💳 <strong>Medio de Pago:</strong> ${escapeHtml(c.metodo_pago || 'ONLINE')} · Ref: <code>${escapeHtml(c.wompi_reference || 'N/A')}</code></div>
+          <div>💳 <strong>Medio de Pago:</strong> ${escapeHtml(c.metodo_pago || 'ONLINE')} (${escapeHtml(c.modalidad_pago || 'TOTAL')}) · Ref: <code>${escapeHtml(c.wompi_reference || 'N/A')}</code></div>
+          ${Number(c.reagendamientos || 0) > 0 ? `<div style="font-size:0.78rem; color:var(--pink-700);">🔁 Reagendamientos usados: ${Number(c.reagendamientos)} / ${Number(c.max_client_reschedules || 2)}</div>` : ''}
         </div>
 
         ${
@@ -835,15 +1087,20 @@ async function fetchAndRenderPrivateCita(citaId, token) {
                </div>`
             : `<div class="financial-breakdown">
                  <div class="breakdown-row">
-                   <span>Valor total del servicio (100%):</span>
+                   <span>Valor total del servicio:</span>
                    <strong>${formatCOP(c.monto_total)}</strong>
                  </div>
                  <div class="breakdown-row">
-                   <span>Retención administrativa del 20% por cancelación:</span>
+                   <span>Pagado hasta ahora:</span>
+                   <strong style="color:#137333;">${formatCOP(paidAmount)}</strong>
+                 </div>
+                 ${balanceAmount > 0 ? `<div class="breakdown-row"><span>Saldo pendiente en el salón:</span><strong style="color:#92400e;">${formatCOP(balanceAmount)}</strong></div>` : ''}
+                 <div class="breakdown-row">
+                   <span>Retención administrativa (20% sobre lo pagado):</span>
                    <strong>${formatCOP(c.monto_retencion_20)}</strong>
                  </div>
                  <div class="breakdown-row highlight-refund">
-                   <span>Monto exacto de reembolso del 80% por cancelación:</span>
+                   <span>Reembolso estimado (80% sobre lo pagado):</span>
                    <strong>${formatCOP(c.monto_reembolso_80)}</strong>
                  </div>
                </div>`
@@ -854,20 +1111,97 @@ async function fetchAndRenderPrivateCita(citaId, token) {
         </p>
 
         ${
+          canReschedule
+            ? `<div class="reschedule-inline-panel">
+                 <strong style="font-size:0.86rem; color:var(--pink-700);">🗓️ ¿Necesitas cambiar tu fecha u hora?</strong>
+                 <p style="font-size:0.77rem; color:var(--neutral-600); margin:0.2rem 0 0.55rem;">Puedes reagendar en línea con al menos ${Number(c.min_reschedule_notice_hours || 12)}h de anticipación (máx. ${Number(c.max_client_reschedules || 2)} veces).</p>
+                 <div class="form-row" style="gap:0.45rem;">
+                   <input type="date" id="clientReschDate" class="form-control select-sm" min="${escapeHtml(getTodayBogotaYmd())}" value="${escapeHtml(curStartYmd)}" onchange="loadClientRescheduleSlots('${escapeHtml(c.id)}', '${Number(c.servicio_id)}')" />
+                   <select id="clientReschSlot" class="form-control select-sm">
+                     <option value="">Selecciona nueva fecha...</option>
+                   </select>
+                 </div>
+                 <div style="display:flex; gap:0.5rem; margin-top:0.5rem; flex-wrap:wrap;">
+                   <button type="button" class="btn btn-secondary btn-sm" onclick="loadClientRescheduleSlots('${escapeHtml(c.id)}', '${Number(c.servicio_id)}')">🔍 Ver horas libres</button>
+                   <button type="button" class="btn btn-primary btn-sm" onclick="handleClientRescheduleCita('${escapeHtml(c.id)}', '${escapeHtml(token)}')">✅ Confirmar nueva hora</button>
+                 </div>
+               </div>`
+            : !isTerminal
+              ? `<div class="empty-state" style="padding:0.55rem; margin-bottom:0.6rem; font-size:0.78rem;">Para cambiar fecha u hora con menos de ${Number(c.min_reschedule_notice_hours || 12)}h o más de ${Number(c.max_client_reschedules || 2)} cambios, escríbenos al <a href="https://wa.me/573124597896" target="_blank" rel="noopener" style="color:var(--pink-700); font-weight:700;">WhatsApp +57 312 459 7896</a>.</div>`
+              : ''
+        }
+
+        ${
           canCancel
-            ? `<button type="button" class="btn btn-danger btn-block" onclick="handleClientCancelCita('${escapeHtml(c.id)}', '${escapeHtml(token)}', ${c.monto_reembolso_80}, ${c.monto_retencion_20}, ${isPaidConfirmed ? 'true' : 'false'})">
+            ? `<button type="button" class="btn btn-danger btn-block" style="margin-top:0.65rem;" onclick="handleClientCancelCita('${escapeHtml(c.id)}', '${escapeHtml(token)}', ${c.monto_reembolso_80}, ${c.monto_retencion_20}, ${isPaidConfirmed ? 'true' : 'false'})">
                  ${
                    isPaidConfirmed
                      ? `⚠️ Cancelar Mi Reserva (Solicitar Reembolso del 80%: ${formatCOP(c.monto_reembolso_80)})`
                      : `⚠️ Cancelar Mi Solicitud / Reserva`
                  }
                </button>`
-            : `<div class="empty-state">Esta reserva ya se encuentra en estado <strong>${escapeHtml(c.estado)}</strong>.</div>`
+            : isTerminal
+              ? `<div class="empty-state" style="margin-top:0.6rem;">Esta reserva se encuentra en estado <strong>${escapeHtml(statusDisplay)}</strong>.</div>`
+              : `<div class="empty-state" style="margin-top:0.6rem; font-size:0.8rem;">Las cancelaciones en línea requieren al menos ${Number(c.min_cancel_notice_hours || 6)}h de anticipación. Escríbenos por <a href="https://wa.me/573124597896" target="_blank" rel="noopener" style="color:var(--pink-700); font-weight:700;">WhatsApp +57 312 459 7896</a>.</div>`
         }
       </div>
     `;
   } catch (err) {
     container.innerHTML = `<div class="alert-error">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function loadClientRescheduleSlots(_citaId, servicioId) {
+  const dateEl = document.getElementById('clientReschDate');
+  const slotSel = document.getElementById('clientReschSlot');
+  if (!dateEl || !slotSel || !dateEl.value) return;
+  slotSel.innerHTML = `<option value="">Consultando horas...</option>`;
+  try {
+    const res = await fetch(
+      `${API_BASE}/api/disponibilidad?fecha=${encodeURIComponent(dateEl.value)}&servicio_id=${encodeURIComponent(servicioId)}`
+    );
+    const data = await res.json();
+    const list = Array.isArray(data.horarios_disponibles) ? data.horarios_disponibles : [];
+    if (list.length === 0) {
+      slotSel.innerHTML = `<option value="">Sin cupos libres ese día</option>`;
+      return;
+    }
+    slotSel.innerHTML =
+      `<option value="">Elige una hora...</option>` +
+      list.map((h) => `<option value="${escapeHtml(h)}">${escapeHtml(h)}</option>`).join('');
+  } catch {
+    slotSel.innerHTML = `<option value="">Error cargando horarios</option>`;
+  }
+}
+
+async function handleClientRescheduleCita(citaId, token) {
+  const fecha = document.getElementById('clientReschDate')?.value || '';
+  const hora = document.getElementById('clientReschSlot')?.value || '';
+  if (!fecha || !hora) {
+    alert('Primero selecciona la nueva fecha, toca "Ver horas libres" y elige una hora.');
+    return;
+  }
+  if (!confirm(`¿Confirmar el cambio de tu cita al ${fecha} a las ${hora}?`)) return;
+  try {
+    const res = await fetch(
+      `${API_BASE}/api/citas/${encodeURIComponent(citaId)}/reagendar?token=${encodeURIComponent(token)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token,
+          fecha_hora_inicio: `${fecha}T${hora}:00-05:00`,
+        }),
+      }
+    );
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'No se pudo reagendar tu cita.');
+    }
+    alert(`✅ ${data.mensaje || 'Cita reagendada con éxito.'}`);
+    await fetchAndRenderPrivateCita(citaId, token);
+  } catch (err) {
+    alert(`Error: ${err.message}`);
   }
 }
 
@@ -1014,10 +1348,10 @@ async function handleAdminLogin(event) {
       throw new Error(data.error || 'Clave incorrecta');
     }
 
-    state.adminToken = data.token || 'COOKIE_SESSION';
-    if (data.token) {
-      sessionStorage.setItem('superlook_admin_token', data.token);
-    }
+    state.adminToken = 'COOKIE_SESSION';
+    try {
+      sessionStorage.removeItem('superlook_admin_token');
+    } catch {}
     document.getElementById('inputAdminPassword').value = '';
     await checkAndLoadAdminPanel();
   } catch (err) {
@@ -1038,7 +1372,10 @@ async function handleAdminLogout() {
   }
   state.adminToken = '';
   state.lastAdminChatsHash = '';
-  sessionStorage.removeItem('superlook_admin_token');
+  state.lastAdminChatsUpdatedAt = '';
+  try {
+    sessionStorage.removeItem('superlook_admin_token');
+  } catch {}
   const loginCard = document.getElementById('adminLoginCard');
   const dashboardContent = document.getElementById('adminDashboardContent');
   if (loginCard) loginCard.classList.remove('hidden');
@@ -1054,16 +1391,12 @@ async function handleSendAdminWhatsAppGuide() {
   }
 
   try {
-    const headers =
-      state.adminToken && state.adminToken !== 'COOKIE_SESSION'
-        ? { Authorization: `Bearer ${state.adminToken}` }
-        : {};
     const { res, data } = await fetchJsonSafe(
       `${API_BASE}/api/admin/whatsapp/enviar-guia`,
       {
         method: 'POST',
         credentials: 'same-origin',
-        headers,
+        headers: getAdminAuthHeaders(),
       },
       12000
     );
@@ -1140,6 +1473,8 @@ async function loadAdminData() {
     const secondaryTasks = [
       loadAdminNotionStatus(),
       loadAdminScheduleConfig(),
+      loadAdminBlocks(),
+      loadAdminClientas(),
       loadAdminChats(),
       loadAdminQuotes(),
     ];
@@ -1148,7 +1483,6 @@ async function loadAdminData() {
     }
     await Promise.all(secondaryTasks);
 
-    // Re-aplicar sección organizada (Resumen muestra Calendario + Turnos + alertas pendientes si existen)
     switchAdminSection(state.adminActiveSection || 'inicio');
     updateAdminSearchMatchesBar();
   } catch (err) {
@@ -1556,6 +1890,11 @@ function renderAdminQuotes() {
               : ''
           }
           <div style="font-size:0.82rem; color:#383e4c; margin-top:0.2rem;">${escapeHtml(q.descripcion_diseno)}</div>
+          ${
+            q.foto_preview_data_url && String(q.foto_preview_data_url).startsWith('data:image/')
+              ? `<img src="${escapeHtml(q.foto_preview_data_url)}" alt="Foto de referencia ${safeCode}" class="quote-admin-thumb" onclick="openQuotePhotoModal('${safeCode}')" />`
+              : ''
+          }
           ${q.analisis_ia ? `<div style="font-size:0.78rem; color:#667085; margin-top:0.15rem;">🤖 IA: ${escapeHtml(q.analisis_ia)}</div>` : ''}
           <div style="font-size:0.78rem; margin-top:0.25rem; color:#505868;">
             ${
@@ -1597,6 +1936,19 @@ function renderAdminQuotes() {
       `;
     })
     .join('');
+}
+
+function openQuotePhotoModal(code) {
+  const quote = (state.adminQuotes || []).find((q) => q.code === code);
+  const src = quote?.foto_preview_data_url || '';
+  if (!src.startsWith('data:image/')) return;
+  const w = window.open('', '_blank', 'noopener');
+  if (w) {
+    w.document.write(
+      `<!DOCTYPE html><html lang="es"><head><title>Foto ${escapeHtml(code)}</title></head><body style="margin:0;background:#111;display:flex;align-items:center;justify-content:center;min-height:100vh;"><img src="${escapeHtml(src)}" style="max-width:95vw;max-height:95vh;border-radius:10px;" /></body></html>`
+    );
+    w.document.close();
+  }
 }
 
 async function handleResolveQuote(code, action) {
@@ -1648,16 +2000,25 @@ async function handleResolveQuote(code, action) {
 async function loadAdminChats(forceRender = false) {
   if (!state.adminToken) return;
   try {
-    const res = await fetch(`${API_BASE}/api/admin/chats`, {
+    const qs =
+      !forceRender && state.lastAdminChatsUpdatedAt
+        ? `?since=${encodeURIComponent(state.lastAdminChatsUpdatedAt)}`
+        : '';
+    const res = await fetch(`${API_BASE}/api/admin/chats${qs}`, {
       credentials: 'same-origin',
-        headers: getAdminAuthHeaders(),
+      headers: getAdminAuthHeaders(),
     });
     if (!res.ok) return;
     const data = await res.json();
+    if (data.latest_updated_at) {
+      state.lastAdminChatsUpdatedAt = data.latest_updated_at;
+    }
+    if (!forceRender && data.unchanged === true) {
+      return;
+    }
     const incomingChats = data.chats || [];
     const nextHash = JSON.stringify(incomingChats);
 
-    // Evitar re-renderizar si no hay mensajes nuevos (así el scroll nunca brinca mientras lees)
     if (!forceRender && nextHash === state.lastAdminChatsHash) {
       return;
     }
@@ -1877,21 +2238,41 @@ function renderAdminPaymentBreakdown() {
     TRANSFERENCIA: { total: 0, count: 0 },
     ONLINE: { total: 0, count: 0 },
   };
+  let porCobrar = 0;
+  let porCobrarCount = 0;
 
   confirmadas.forEach((c) => {
-    const info = classifyPaymentMethod(c.metodo_pago);
-    buckets[info.group].total += Number(c.monto_total || 0);
-    buckets[info.group].count += 1;
+    const paid = getCitaPaidAmount(c);
+    const balance = getCitaBalanceAmount(c);
+    if (balance > 0) {
+      porCobrar += balance;
+      porCobrarCount += 1;
+    }
+    if (paid <= 0) return;
+
+    const expectedOnline = Number(c.monto_online_esperado || 0);
+    if (c.metodo_saldo && c.modalidad_pago === 'ABONO_30' && expectedOnline > 0 && paid > expectedOnline) {
+      const onlineGroup = classifyPaymentMethod(c.metodo_pago).group;
+      const saldoGroup = classifyPaymentMethod(c.metodo_saldo).group;
+      buckets[onlineGroup].total += expectedOnline;
+      buckets[onlineGroup].count += 1;
+      buckets[saldoGroup].total += paid - expectedOnline;
+      buckets[saldoGroup].count += 1;
+    } else {
+      const info = classifyPaymentMethod(c.metodo_pago);
+      buckets[info.group].total += paid;
+      buckets[info.group].count += 1;
+    }
   });
 
   container.innerHTML = `
     <div class="pay-summary-card pay-efectivo">
-      <div class="pay-summary-title">💵 Ingresos Efectivo</div>
+      <div class="pay-summary-title">💵 Cobrado Efectivo</div>
       <div class="pay-summary-amount">${formatCOP(buckets.EFECTIVO.total)}</div>
       <div class="pay-summary-count">${buckets.EFECTIVO.count} pago(s)</div>
     </div>
     <div class="pay-summary-card pay-qr">
-      <div class="pay-summary-title">📲 Ingresos Código QR</div>
+      <div class="pay-summary-title">📲 Cobrado Código QR</div>
       <div class="pay-summary-amount">${formatCOP(buckets.QR.total)}</div>
       <div class="pay-summary-count">${buckets.QR.count} pago(s)</div>
     </div>
@@ -1904,6 +2285,11 @@ function renderAdminPaymentBreakdown() {
       <div class="pay-summary-title">💳 Pasarela Online</div>
       <div class="pay-summary-amount">${formatCOP(buckets.ONLINE.total)}</div>
       <div class="pay-summary-count">${buckets.ONLINE.count} pago(s) (Bold/Wompi)</div>
+    </div>
+    <div class="pay-summary-card" style="border-left:4px solid #d97706;">
+      <div class="pay-summary-title">⏳ Por Cobrar en Salón</div>
+      <div class="pay-summary-amount" style="color:#92400e;">${formatCOP(porCobrar)}</div>
+      <div class="pay-summary-count">${porCobrarCount} saldo(s) pendiente(s)</div>
     </div>
   `;
 }
@@ -2281,26 +2667,43 @@ async function handleAdminManualBooking(event) {
   btn.textContent = 'Guardando ingreso y bloqueando turno...';
 
   try {
-    const res = await fetch(`${API_BASE}/api/admin/citas`, {
+    const payload = {
+      cliente_nombre: nombre,
+      cliente_telefono: telefono,
+      servicio_id: servicioIdPayload,
+      monto_total: montoTotal,
+      duracion_minutos: duracionMinutos,
+      fecha_hora_inicio: `${fecha}T${hora}:00-05:00`,
+      metodo_pago: metodoPago,
+      estado,
+      referencia_pago: referenciaPago,
+      detalle_servicio: detalleServicio || undefined,
+      cotizacion_code: cotizacionCode || undefined,
+      notificar_whatsapp: notificarWpp,
+    };
+
+    let res = await fetch(`${API_BASE}/api/admin/citas`, {
       method: 'POST',
       credentials: 'same-origin',
       headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        cliente_nombre: nombre,
-        cliente_telefono: telefono,
-        servicio_id: servicioIdPayload,
-        monto_total: montoTotal,
-        duracion_minutos: duracionMinutos,
-        fecha_hora_inicio: `${fecha}T${hora}:00-05:00`,
-        metodo_pago: metodoPago,
-        estado,
-        referencia_pago: referenciaPago,
-        detalle_servicio: detalleServicio || undefined,
-        cotizacion_code: cotizacionCode || undefined,
-        notificar_whatsapp: notificarWpp,
-      }),
+      body: JSON.stringify(payload),
     });
-    const data = await res.json();
+    let data = await res.json();
+
+    if (res.status === 409 && data.overlap_warning) {
+      const proceed = confirm(
+        `${data.error || 'Ya existe una cita o bloqueo en ese horario.'}\n\n¿Deseas guardar esta cita de todos modos?`
+      );
+      if (!proceed) return;
+      res = await fetch(`${API_BASE}/api/admin/citas`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ ...payload, allow_overlap: true }),
+      });
+      data = await res.json();
+    }
+
     if (!res.ok || !data.ok) {
       throw new Error(data.error || 'No se pudo registrar el ingreso manual.');
     }
@@ -2363,6 +2766,132 @@ async function handleAdminConfirmManualPayment(citaId, metodoPago) {
   }
 }
 
+async function handleAdminCollectBalance(citaId, metodoDefault = 'EFECTIVO') {
+  const cita = (state.adminCitas || []).find((c) => c.id === citaId);
+  const saldo = getCitaBalanceAmount(cita);
+  if (saldo <= 0) {
+    alert('Esta cita no tiene saldo pendiente por cobrar.');
+    return;
+  }
+  const rawMethod = prompt(
+    `Saldo pendiente de ${cita?.cliente_nombre || 'clienta'}: ${formatCOP(saldo)}\n\n` +
+      `¿Por qué medio recibiste este pago? Escribe EFECTIVO, QR, TRANSFERENCIA o BOLD:`,
+    metodoDefault
+  );
+  if (!rawMethod) return;
+  const metodo = rawMethod.trim().toUpperCase();
+  const valid = ['EFECTIVO', 'QR', 'TRANSFERENCIA', 'BOLD', 'WOMPI'];
+  const metodoPago = valid.includes(metodo) ? metodo : 'EFECTIVO';
+
+  try {
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/citas/${encodeURIComponent(citaId)}/cobrar-saldo`,
+      {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ metodo_pago: metodoPago }),
+      },
+      12000
+    );
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'No se pudo registrar el cobro del saldo.');
+    }
+    alert(`✅ ${data.mensaje || `Saldo de ${formatCOP(saldo)} cobrado en ${metodoPago}.`}`);
+    await loadAdminData();
+  } catch (err) {
+    alert(`Error: ${err.message}`);
+  }
+}
+
+function openAdminRescheduleModal(citaId) {
+  const cita = (state.adminCitas || []).find((c) => c.id === citaId);
+  if (!cita) return;
+  const modal = document.getElementById('adminRescheduleModal');
+  if (!modal) return;
+  const { ymd, hhmm } = getBogotaHourAndYmd(cita.fecha_hora_inicio);
+  document.getElementById('reschCitaId').value = cita.id;
+  document.getElementById('reschFecha').value = ymd || getTodayBogotaYmd();
+  document.getElementById('reschHora').value = hhmm || '10:00';
+  document.getElementById('reschMotivo').value = '';
+  const allowEl = document.getElementById('reschAllowOverlap');
+  if (allowEl) allowEl.checked = false;
+  const sub = document.getElementById('adminRescheduleSubtitle');
+  if (sub) {
+    sub.textContent = `${cita.cliente_nombre} · ${cita.servicio_nombre || 'Servicio'} (actual: ${ymd} ${hhmm})`;
+  }
+  modal.classList.remove('hidden');
+}
+
+function closeAdminRescheduleModal() {
+  document.getElementById('adminRescheduleModal')?.classList.add('hidden');
+}
+
+async function handleAdminRescheduleSubmit(event) {
+  event.preventDefault();
+  const citaId = document.getElementById('reschCitaId')?.value || '';
+  const fecha = document.getElementById('reschFecha')?.value || '';
+  const hora = document.getElementById('reschHora')?.value || '';
+  const motivo = (document.getElementById('reschMotivo')?.value || '').trim();
+  const allowOverlap = Boolean(document.getElementById('reschAllowOverlap')?.checked);
+  const btn = document.getElementById('btnSubmitReschedule');
+  if (!citaId || !fecha || !hora) return;
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ Reagendando...';
+  }
+  try {
+    const payload = {
+      fecha_hora_inicio: `${fecha}T${hora}:00-05:00`,
+      motivo: motivo || undefined,
+      allow_overlap: allowOverlap,
+    };
+    let { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/citas/${encodeURIComponent(citaId)}/reagendar`,
+      {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      },
+      12000
+    );
+    if (res.status === 409 && data.overlap_warning && !allowOverlap) {
+      const proceed = confirm(
+        `${data.error || 'Ese horario se cruza con otra cita o bloqueo.'}\n\n¿Deseas reagendarla allí de todos modos?`
+      );
+      if (!proceed) return;
+      const retry = await fetchJsonSafe(
+        `${API_BASE}/api/citas/${encodeURIComponent(citaId)}/reagendar`,
+        {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ ...payload, allow_overlap: true }),
+        },
+        12000
+      );
+      res = retry.res;
+      data = retry.data;
+    }
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'No se pudo reagendar la cita.');
+    }
+    closeAdminRescheduleModal();
+    state.availabilityCache.clear();
+    alert(`✅ ${data.mensaje || 'Cita reagendada correctamente.'}`);
+    await loadAdminData();
+  } catch (err) {
+    alert(`Error: ${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '✅ Confirmar Cambio y Avisar';
+    }
+  }
+}
+
 async function handleAdminCompleteCita(citaId) {
   const cita = (state.adminCitas || []).find((c) => c.id === citaId);
   const label = cita ? `${cita.cliente_nombre} (${cita.servicio_nombre || 'Servicio'})` : 'este turno';
@@ -2402,6 +2931,54 @@ async function handleAdminCompleteCita(citaId) {
   }
 }
 
+const WEEKDAY_SHORT_ES = { 0: 'Dom', 1: 'Lun', 2: 'Mar', 3: 'Mié', 4: 'Jue', 5: 'Vie', 6: 'Sáb' };
+
+function renderScheduleWeekdayChips() {
+  const draft = new Set((state.schedClosedWeekdaysDraft || []).map(Number));
+  document.querySelectorAll('#schedClosedWeekdays .weekday-chip').forEach((btn) => {
+    const wd = Number(btn.dataset.wd);
+    btn.classList.toggle('closed', draft.has(wd));
+    btn.setAttribute('aria-pressed', draft.has(wd) ? 'true' : 'false');
+  });
+}
+
+function toggleScheduleClosedWeekday(wd) {
+  const num = Number(wd);
+  const current = new Set((state.schedClosedWeekdaysDraft || []).map(Number));
+  if (current.has(num)) {
+    current.delete(num);
+  } else {
+    if (current.size >= 6) {
+      alert('Debes dejar al menos 1 día abierto a la semana.');
+      return;
+    }
+    current.add(num);
+  }
+  state.schedClosedWeekdaysDraft = Array.from(current).sort((a, b) => a - b);
+  renderScheduleWeekdayChips();
+}
+
+function toggleScheduleLunchInputs() {
+  const enabled = Boolean(document.getElementById('schedLunchEnabled')?.checked);
+  document.getElementById('schedLunchInputs')?.classList.toggle('hidden', !enabled);
+}
+
+function toggleBlockHoursInputs() {
+  const todoElDia = Boolean(document.getElementById('blkTodoElDia')?.checked);
+  document.getElementById('blkHoursWrap')?.classList.toggle('hidden', todoElDia);
+}
+
+function formatScheduleSummaryHtml(horario, prefix = 'Horario activo ahora:') {
+  const closedList = Array.isArray(horario.closed_weekdays)
+    ? horario.closed_weekdays.map((w) => WEEKDAY_SHORT_ES[Number(w)]).filter(Boolean)
+    : [];
+  const closedTxt = closedList.length > 0 ? ` · Cerrado: <strong>${closedList.join(', ')}</strong>` : '';
+  const lunchTxt = horario.lunch_enabled
+    ? ` · Almuerzo: <strong>${escapeHtml(horario.lunch_start_hhmm)}–${escapeHtml(horario.lunch_end_hhmm)}</strong>`
+    : '';
+  return `${prefix} apertura <strong>${escapeHtml(horario.open_hhmm)}</strong> · última cita permitida <strong>${escapeHtml(horario.last_start_hhmm)}</strong> · cierre máximo <strong>${escapeHtml(horario.close_hhmm)}</strong>${lunchTxt}${closedTxt}.`;
+}
+
 async function loadAdminScheduleConfig() {
   if (!state.adminToken) return;
   try {
@@ -2415,15 +2992,26 @@ async function loadAdminScheduleConfig() {
     );
     if (!res.ok || !data.ok || !data.horario) return;
     state.scheduleConfig = data.horario;
+    state.schedClosedWeekdaysDraft = Array.isArray(data.horario.closed_weekdays)
+      ? data.horario.closed_weekdays.map(Number)
+      : [];
     const openEl = document.getElementById('schedOpen');
     const lastEl = document.getElementById('schedLastStart');
     const closeEl = document.getElementById('schedClose');
+    const lunchChk = document.getElementById('schedLunchEnabled');
+    const lunchStartEl = document.getElementById('schedLunchStart');
+    const lunchEndEl = document.getElementById('schedLunchEnd');
     const msgEl = document.getElementById('schedStatusMsg');
     if (openEl) openEl.value = data.horario.open_hhmm || '08:00';
     if (lastEl) lastEl.value = data.horario.last_start_hhmm || '17:00';
     if (closeEl) closeEl.value = data.horario.close_hhmm || '18:00';
+    if (lunchChk) lunchChk.checked = Boolean(data.horario.lunch_enabled);
+    if (lunchStartEl) lunchStartEl.value = data.horario.lunch_start_hhmm || '12:30';
+    if (lunchEndEl) lunchEndEl.value = data.horario.lunch_end_hhmm || '13:30';
+    renderScheduleWeekdayChips();
+    toggleScheduleLunchInputs();
     if (msgEl) {
-      msgEl.innerHTML = `Horario activo ahora: apertura <strong>${escapeHtml(data.horario.open_hhmm)}</strong> · última cita permitida <strong>${escapeHtml(data.horario.last_start_hhmm)}</strong> · cierre máximo <strong>${escapeHtml(data.horario.close_hhmm)}</strong>.`;
+      msgEl.innerHTML = formatScheduleSummaryHtml(data.horario);
     }
   } catch (err) {
     console.error('Error cargando límite horario:', err);
@@ -2445,6 +3033,12 @@ async function handleSaveScheduleConfig(event) {
   const open_hhmm = document.getElementById('schedOpen')?.value || '08:00';
   const last_start_hhmm = document.getElementById('schedLastStart')?.value || '17:00';
   const close_hhmm = document.getElementById('schedClose')?.value || '18:00';
+  const closed_weekdays = Array.isArray(state.schedClosedWeekdaysDraft)
+    ? state.schedClosedWeekdaysDraft
+    : [];
+  const lunch_enabled = Boolean(document.getElementById('schedLunchEnabled')?.checked);
+  const lunch_start_hhmm = document.getElementById('schedLunchStart')?.value || '12:30';
+  const lunch_end_hhmm = document.getElementById('schedLunchEnd')?.value || '13:30';
   const btn = document.getElementById('btnSaveScheduleConfig');
 
   if (btn) {
@@ -2459,7 +3053,15 @@ async function handleSaveScheduleConfig(event) {
         method: 'PUT',
         credentials: 'same-origin',
         headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ open_hhmm, last_start_hhmm, close_hhmm }),
+        body: JSON.stringify({
+          open_hhmm,
+          last_start_hhmm,
+          close_hhmm,
+          closed_weekdays,
+          lunch_enabled,
+          lunch_start_hhmm,
+          lunch_end_hhmm,
+        }),
       },
       9000
     );
@@ -2467,20 +3069,359 @@ async function handleSaveScheduleConfig(event) {
       throw new Error(data.error || 'No se pudo guardar el límite de horario.');
     }
     state.scheduleConfig = data.horario;
+    state.schedClosedWeekdaysDraft = Array.isArray(data.horario.closed_weekdays)
+      ? data.horario.closed_weekdays.map(Number)
+      : [];
+    renderScheduleWeekdayChips();
+    toggleScheduleLunchInputs();
     state.availabilityCache.clear();
     const msgEl = document.getElementById('schedStatusMsg');
     if (msgEl) {
-      msgEl.innerHTML = `✅ Guardado: apertura <strong>${escapeHtml(data.horario.open_hhmm)}</strong> · última cita permitida <strong>${escapeHtml(data.horario.last_start_hhmm)}</strong> · cierre máximo <strong>${escapeHtml(data.horario.close_hhmm)}</strong>.`;
+      msgEl.innerHTML = formatScheduleSummaryHtml(data.horario, '✅ Guardado:');
     }
-    alert(`✅ ${data.mensaje || 'Límite de horario guardado. Ya aplica en la página y el Bot.'}`);
+    alert(`✅ ${data.mensaje || 'Horario guardado. Ya aplica en la página y el Bot.'}`);
   } catch (err) {
     alert(`Error: ${err.message}`);
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = '💾 Guardar Límite';
+      btn.textContent = '💾 Guardar Horario';
     }
   }
+}
+
+async function loadAdminBlocks() {
+  if (!state.adminToken) return;
+  const blkStartEl = document.getElementById('blkStartYmd');
+  if (blkStartEl && !blkStartEl.value) {
+    blkStartEl.value = getTodayBogotaYmd();
+  }
+  try {
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/admin/bloqueos`,
+      { credentials: 'same-origin', headers: getAdminAuthHeaders() },
+      7000
+    );
+    if (!res.ok || !data.ok) return;
+    state.adminBloqueos = Array.isArray(data.bloqueos) ? data.bloqueos : [];
+    renderAdminBlocks();
+  } catch (err) {
+    console.error('Error cargando bloqueos:', err);
+  }
+}
+
+function renderAdminBlocks() {
+  const listEl = document.getElementById('adminBlocksList');
+  if (!listEl) return;
+  if (!state.adminBloqueos || state.adminBloqueos.length === 0) {
+    listEl.innerHTML = `<span style="font-size:0.76rem; color:var(--neutral-500);">Sin días u horas bloqueadas manualmente.</span>`;
+    return;
+  }
+  listEl.innerHTML = state.adminBloqueos
+    .map((b) => {
+      const startInfo = getBogotaHourAndYmd(b.fecha_inicio_iso);
+      const endInfo = getBogotaHourAndYmd(b.fecha_fin_iso);
+      const dateTxt = b.todo_el_dia
+        ? startInfo.ymd === endInfo.ymd
+          ? `${startInfo.ymd} (Todo el día)`
+          : `${startInfo.ymd} al ${endInfo.ymd}`
+        : `${startInfo.ymd} ${startInfo.hhmm}–${endInfo.hhmm}`;
+      return `
+        <span class="block-chip-item">
+          <span>🚫 <strong>${escapeHtml(dateTxt)}</strong> · ${escapeHtml(b.motivo)}</span>
+          <button type="button" class="combo-chip-remove" onclick="handleDeleteAdminBlock('${escapeHtml(b.id)}')" title="Quitar bloqueo" aria-label="Eliminar bloqueo">×</button>
+        </span>
+      `;
+    })
+    .join('');
+}
+
+async function handleCreateAdminBlock(event) {
+  event.preventDefault();
+  if (!state.adminToken) return;
+  const fecha_inicio_ymd = document.getElementById('blkStartYmd')?.value || '';
+  const fecha_fin_ymd = document.getElementById('blkEndYmd')?.value || fecha_inicio_ymd;
+  const motivo = (document.getElementById('blkMotivo')?.value || '').trim();
+  const todo_el_dia = Boolean(document.getElementById('blkTodoElDia')?.checked);
+  const hora_inicio = document.getElementById('blkHoraInicio')?.value || '13:00';
+  const hora_fin = document.getElementById('blkHoraFin')?.value || '18:00';
+  const btn = document.getElementById('btnCreateBlock');
+
+  if (!fecha_inicio_ymd || !motivo) return;
+  if (btn) btn.disabled = true;
+  try {
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/admin/bloqueos`,
+      {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          fecha_inicio_ymd,
+          fecha_fin_ymd: fecha_fin_ymd || fecha_inicio_ymd,
+          motivo,
+          todo_el_dia,
+          hora_inicio: todo_el_dia ? undefined : hora_inicio,
+          hora_fin: todo_el_dia ? undefined : hora_fin,
+        }),
+      },
+      9000
+    );
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'No se pudo guardar el bloqueo.');
+    }
+    document.getElementById('blkMotivo').value = '';
+    document.getElementById('blkEndYmd').value = '';
+    state.availabilityCache.clear();
+    await loadAdminBlocks();
+  } catch (err) {
+    alert(`Error: ${err.message}`);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function handleDeleteAdminBlock(blockId) {
+  if (!confirm('¿Quitar este bloqueo de agenda para volver a recibir reservas en ese horario?')) return;
+  try {
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/admin/bloqueos/${encodeURIComponent(blockId)}`,
+      {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders(),
+      },
+      8000
+    );
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'No se pudo eliminar el bloqueo.');
+    }
+    state.availabilityCache.clear();
+    await loadAdminBlocks();
+  } catch (err) {
+    alert(`Error: ${err.message}`);
+  }
+}
+
+async function loadAdminClientas() {
+  if (!state.adminToken) return;
+  try {
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/admin/clientas`,
+      { credentials: 'same-origin', headers: getAdminAuthHeaders() },
+      10000
+    );
+    if (!res.ok || !data.ok) return;
+    state.adminClientas = Array.isArray(data.clientas) ? data.clientas : [];
+    renderAdminClientas();
+  } catch (err) {
+    console.error('Error cargando clientas CRM:', err);
+  }
+}
+
+function renderAdminClientas() {
+  const container = document.getElementById('adminClientasList');
+  if (!container) return;
+  const localQ = normalizeSearchText(document.getElementById('adminClientasSearch')?.value || '');
+  const globalQ = normalizeSearchText(state.adminSearchQuery || '');
+  const qNorm = localQ || globalQ;
+
+  const list = (state.adminClientas || []).filter((cl) =>
+    matchesTextQuery(qNorm, [
+      cl.nombre,
+      cl.telefono,
+      cl.ultimo_servicio,
+      cl.tono_formula,
+      cl.alergias,
+      cl.notas_tecnicas,
+      cl.preferencias,
+    ])
+  );
+
+  if (list.length === 0) {
+    container.innerHTML = `<div class="empty-state">${qNorm ? 'No hay clientas que coincidan con tu búsqueda.' : 'Aún no hay historial de clientas con teléfono registrado.'}</div>`;
+    return;
+  }
+
+  container.innerHTML = list
+    .map((cl) => {
+      const safePhone = escapeHtml(cl.telefono);
+      const lastDate = cl.ultima_fecha ? getBogotaHourAndYmd(cl.ultima_fecha).ymd : '—';
+      return `
+        <div class="admin-item">
+          <div class="admin-item-header">
+            <div>
+              <strong>👩‍🦰 ${escapeHtml(cl.nombre)}</strong>
+              <span style="font-size:0.78rem; color:#667085;"> · <a href="https://wa.me/${safePhone}" target="_blank" rel="noopener" style="color:#157347; font-weight:700; text-decoration:none;">+${safePhone}</a></span>
+            </div>
+            <strong style="color:#16794b;">${formatCOP(cl.total_invertido)}</strong>
+          </div>
+          <div style="font-size:0.8rem; color:#4b5563;">
+            Visitas: <strong>${Number(cl.visitas_total || 0)}</strong> (🏁 ${Number(cl.visitas_completadas || 0)} completadas)
+            · Última: <strong>${escapeHtml(lastDate)}</strong>${cl.ultimo_servicio ? ` (${escapeHtml(cl.ultimo_servicio)})` : ''}
+            ${Number(cl.saldo_pendiente || 0) > 0 ? ` · <span style="color:#92400e; font-weight:700;">⏳ Saldo: ${formatCOP(cl.saldo_pendiente)}</span>` : ''}
+          </div>
+          <div class="clienta-card-tags">
+            ${cl.tono_formula ? `<span class="clienta-tag">🎨 ${escapeHtml(cl.tono_formula)}</span>` : ''}
+            ${cl.alergias ? `<span class="clienta-tag alert">⚠️ ${escapeHtml(cl.alergias)}</span>` : ''}
+            ${cl.preferencias ? `<span class="clienta-tag">💜 ${escapeHtml(cl.preferencias)}</span>` : ''}
+          </div>
+          ${cl.notas_tecnicas ? `<div style="font-size:0.78rem; color:#505868; margin-top:0.3rem;">📝 ${escapeHtml(cl.notas_tecnicas)}</div>` : ''}
+          <div class="admin-item-actions" style="margin-top:0.45rem;">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="openAdminClientaModal('${safePhone}')">✏️ Ficha Técnica</button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function openAdminClientaModal(telefono) {
+  const cl = (state.adminClientas || []).find((x) => x.telefono === telefono);
+  if (!cl) return;
+  document.getElementById('cliTelefono').value = cl.telefono;
+  document.getElementById('cliNombre').value = cl.nombre || '';
+  document.getElementById('cliTonoFormula').value = cl.tono_formula || '';
+  document.getElementById('cliAlergias').value = cl.alergias || '';
+  document.getElementById('cliPreferencias').value = cl.preferencias || '';
+  document.getElementById('cliNotas').value = cl.notas_tecnicas || '';
+  const lbl = document.getElementById('adminClientaPhoneLbl');
+  if (lbl) lbl.textContent = `WhatsApp: +${cl.telefono} · ${cl.visitas_total || 0} visita(s)`;
+  document.getElementById('adminClientaModal')?.classList.remove('hidden');
+}
+
+function closeAdminClientaModal() {
+  document.getElementById('adminClientaModal')?.classList.add('hidden');
+}
+
+async function handleSaveClientaFicha(event) {
+  event.preventDefault();
+  const telefono = document.getElementById('cliTelefono')?.value || '';
+  const btn = document.getElementById('btnSaveClienta');
+  if (!telefono) return;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ Guardando...';
+  }
+  try {
+    const { res, data } = await fetchJsonSafe(
+      `${API_BASE}/api/admin/clientas/${encodeURIComponent(telefono)}`,
+      {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          nombre: document.getElementById('cliNombre')?.value.trim(),
+          tono_formula: document.getElementById('cliTonoFormula')?.value.trim(),
+          alergias: document.getElementById('cliAlergias')?.value.trim(),
+          preferencias: document.getElementById('cliPreferencias')?.value.trim(),
+          notas_tecnicas: document.getElementById('cliNotas')?.value.trim(),
+        }),
+      },
+      9000
+    );
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'No se pudo guardar la ficha.');
+    }
+    closeAdminClientaModal();
+    await loadAdminClientas();
+    alert(`✅ ${data.mensaje || 'Ficha técnica guardada.'}`);
+  } catch (err) {
+    alert(`Error: ${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '💾 Guardar Ficha Técnica';
+    }
+  }
+}
+
+function csvEscapeCell(val) {
+  let s = String(val ?? '');
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+function exportMonthlyCsv(kind = 'citas') {
+  let filename = '';
+  let rows = [];
+
+  if (kind === 'gastos') {
+    const mes = (document.getElementById('gasFilterMes')?.value || '').trim();
+    const list = mes
+      ? (state.adminExpenses || []).filter((g) => String(g.fecha_ymd || '').startsWith(mes))
+      : state.adminExpenses || [];
+    if (list.length === 0) {
+      alert('No hay gastos registrados para exportar en este filtro.');
+      return;
+    }
+    filename = `gastos-superlook-${mes || 'todos'}.csv`;
+    rows = [
+      ['ID', 'Fecha', 'Categoria', 'Concepto', 'Metodo', 'Monto_COP', 'Nota'],
+      ...list.map((g) => [g.id, g.fecha_ymd, g.categoria, g.concepto, g.metodo_pago, g.monto_cop, g.nota || '']),
+    ];
+  } else {
+    const ym = state.adminCalendarYearMonth || getTodayBogotaYmd().slice(0, 7);
+    const list = (state.adminCitas || []).filter((c) => {
+      if (c.estado === 'CANCELADA' || c.estado === 'RECHAZADA') return false;
+      return getBogotaHourAndYmd(c.fecha_hora_inicio).ymd.startsWith(ym);
+    });
+    if (list.length === 0) {
+      alert(`No hay citas en ${ym} para exportar.`);
+      return;
+    }
+    filename = `caja-citas-superlook-${ym}.csv`;
+    rows = [
+      [
+        'Fecha',
+        'Hora',
+        'Clienta',
+        'Telefono',
+        'Servicio',
+        'Estado',
+        'Completada',
+        'Metodo_Pago',
+        'Modalidad',
+        'Valor_Total_COP',
+        'Cobrado_Real_COP',
+        'Saldo_Pendiente_COP',
+        'Reembolso_80_COP',
+        'Referencia',
+      ],
+      ...list.map((c) => {
+        const dt = getBogotaHourAndYmd(c.fecha_hora_inicio);
+        return [
+          dt.ymd,
+          dt.hhmm,
+          c.cliente_nombre,
+          c.cliente_telefono,
+          c.servicio_nombre || '',
+          c.estado,
+          c.completada ? 'SI' : 'NO',
+          c.metodo_pago || '',
+          c.modalidad_pago || 'TOTAL',
+          c.monto_total || 0,
+          getCitaPaidAmount(c),
+          getCitaBalanceAmount(c),
+          c.monto_reembolso_80 || 0,
+          c.wompi_reference || '',
+        ];
+      }),
+    ];
+  }
+
+  const csvBody = '\uFEFF' + rows.map((r) => r.map(csvEscapeCell).join(',')).join('\r\n');
+  const blob = new Blob([csvBody], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
 }
 
 function openAdminGuideModal() {
@@ -2875,6 +3816,7 @@ function renderAdminCalendar() {
   };
 
   let monthRevenue = 0;
+  let monthPending = 0;
   let monthExpenses = 0;
   let monthConfirmedCount = 0;
   let monthCompletedCount = 0;
@@ -2887,21 +3829,36 @@ function renderAdminCalendar() {
 
     const entry = ensureDay(ymd);
     if (c.estado === 'CONFIRMADA') {
-      const amount = Number(c.monto_total || 0);
-      entry.revenue += amount;
+      const paid = getCitaPaidAmount(c);
+      const balance = getCitaBalanceAmount(c);
+      entry.revenue += paid;
       entry.confirmedCount += 1;
       if (c.completada) entry.completedCount += 1;
       entry.citas.push(c);
 
-      const mGroup = classifyPaymentMethod(c.metodo_pago).group;
-      entry.methods[mGroup] = (entry.methods[mGroup] || 0) + amount;
-      monthMethods[mGroup] = (monthMethods[mGroup] || 0) + amount;
+      if (paid > 0) {
+        const expectedOnline = Number(c.monto_online_esperado || 0);
+        if (c.metodo_saldo && c.modalidad_pago === 'ABONO_30' && expectedOnline > 0 && paid > expectedOnline) {
+          const onlineGroup = classifyPaymentMethod(c.metodo_pago).group;
+          const saldoGroup = classifyPaymentMethod(c.metodo_saldo).group;
+          entry.methods[onlineGroup] = (entry.methods[onlineGroup] || 0) + expectedOnline;
+          entry.methods[saldoGroup] = (entry.methods[saldoGroup] || 0) + (paid - expectedOnline);
+          monthMethods[onlineGroup] = (monthMethods[onlineGroup] || 0) + expectedOnline;
+          monthMethods[saldoGroup] = (monthMethods[saldoGroup] || 0) + (paid - expectedOnline);
+        } else {
+          const mGroup = classifyPaymentMethod(c.metodo_pago).group;
+          entry.methods[mGroup] = (entry.methods[mGroup] || 0) + paid;
+          monthMethods[mGroup] = (monthMethods[mGroup] || 0) + paid;
+        }
+      }
 
-      monthRevenue += amount;
+      monthRevenue += paid;
+      monthPending += balance;
       monthConfirmedCount += 1;
       if (c.completada) monthCompletedCount += 1;
     } else if (c.estado === 'REEMBOLSO_MANUAL_PENDIENTE' || c.estado === 'REEMBOLSADA') {
-      const ret20 = Math.max(0, Number(c.monto_total || 0) - Number(c.monto_reembolso_80 || 0));
+      const paid = getCitaPaidAmount(c);
+      const ret20 = Math.max(0, paid - Number(c.monto_reembolso_80 || 0));
       entry.revenue += ret20;
       entry.citas.push(c);
       monthRevenue += ret20;
@@ -2925,9 +3882,9 @@ function renderAdminCalendar() {
   if (statsEl) {
     statsEl.innerHTML = `
       <div class="cal-stat-box cal-stat-income">
-        <div class="cal-stat-label">💰 Ingresos del Mes</div>
+        <div class="cal-stat-label">💰 Ingresos Cobrados del Mes</div>
         <div class="cal-stat-val">${formatCOP(monthRevenue)}</div>
-        <div class="cal-stat-sub">💵 ${formatCompactCop(monthMethods.EFECTIVO)} · 📲 ${formatCompactCop(monthMethods.QR)} · 🏦 ${formatCompactCop(monthMethods.TRANSFERENCIA)} · 💳 ${formatCompactCop(monthMethods.ONLINE)}</div>
+        <div class="cal-stat-sub">💵 ${formatCompactCop(monthMethods.EFECTIVO)} · 📲 ${formatCompactCop(monthMethods.QR)} · 🏦 ${formatCompactCop(monthMethods.TRANSFERENCIA)} · 💳 ${formatCompactCop(monthMethods.ONLINE)}${monthPending > 0 ? ` · <strong style="color:#92400e;">⏳ Por cobrar: ${formatCOP(monthPending)}</strong>` : ''}</div>
       </div>
       <div class="cal-stat-box cal-stat-expense">
         <div class="cal-stat-label">💸 Gastos del Mes</div>
@@ -2937,7 +3894,7 @@ function renderAdminCalendar() {
       <div class="cal-stat-box cal-stat-net">
         <div class="cal-stat-label">✨ Caja Neta del Mes</div>
         <div class="cal-stat-val" style="color:${monthNet >= 0 ? '#137333' : '#b42318'};">${formatCOP(monthNet)}</div>
-        <div class="cal-stat-sub">Ingresos menos gastos</div>
+        <div class="cal-stat-sub">Ingresos cobrados menos gastos</div>
       </div>
       <div class="cal-stat-box cal-stat-days">
         <div class="cal-stat-label">✅ Días Atendidos</div>
@@ -3017,9 +3974,11 @@ function renderAdminCalendar() {
               const srvDisplay = formatAdminCitaServiceDisplay(c);
               const isComp = Boolean(c.completada);
               const isRet = c.estado === 'REEMBOLSO_MANUAL_PENDIENTE' || c.estado === 'REEMBOLSADA';
+              const paidAmt = getCitaPaidAmount(c);
+              const balAmt = getCitaBalanceAmount(c);
               const shownAmt = isRet
-                ? Math.max(0, Number(c.monto_total || 0) - Number(c.monto_reembolso_80 || 0))
-                : Number(c.monto_total || 0);
+                ? Math.max(0, paidAmt - Number(c.monto_reembolso_80 || 0))
+                : paidAmt;
               return `
                 <div class="cal-detail-item ${isComp ? 'ticket-completed-card' : ''}">
                   <div class="admin-item-header">
@@ -3029,11 +3988,17 @@ function renderAdminCalendar() {
                     </div>
                     <div style="text-align:right;">
                       <div style="font-weight:800; color:#137333;">+${formatCOP(shownAmt)}</div>
+                      ${!isRet && balAmt > 0 ? `<div style="font-size:0.72rem; color:#92400e; font-weight:700;">⏳ Saldo: ${formatCOP(balAmt)}</div>` : ''}
                       <span class="method-badge ${payInfo.cls}">${isRet ? 'Retención 20%' : payInfo.label}</span>
                     </div>
                   </div>
                   <div class="admin-item-actions" style="margin-top:0.35rem;">
                     <span class="status-badge ${isComp ? 'status-COMPLETADA' : `status-${escapeHtml(c.estado)}`}">${isComp ? '🏁 COMPLETADA' : escapeHtml(c.estado)}</span>
+                    ${
+                      !isRet && c.estado === 'CONFIRMADA' && balAmt > 0
+                        ? `<button type="button" class="btn btn-primary btn-sm" onclick="handleAdminCollectBalance('${escapeHtml(c.id)}')">💵 Cobrar Saldo (${formatCOP(balAmt)})</button>`
+                        : ''
+                    }
                     ${
                       c.estado === 'CONFIRMADA' && !isComp
                         ? `<button type="button" class="btn btn-success btn-sm" onclick="handleAdminCompleteCita('${escapeHtml(c.id)}')">✅ Completar</button>`
@@ -3343,12 +4308,16 @@ function switchAdminSection(section) {
   if (state.adminActiveSection === 'gastos') {
     initExpenseFormDefaults();
   }
+  if (state.adminActiveSection === 'clientas' && (!state.adminClientas || state.adminClientas.length === 0)) {
+    loadAdminClientas();
+  }
   document.querySelectorAll('.admin-subtab').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.section === state.adminActiveSection);
   });
 
   const map = {
     calendario: document.getElementById('adminSecCalendario'),
+    clientas: document.getElementById('adminSecClientas'),
     gastos: document.getElementById('adminSecGastos'),
     escaner: document.getElementById('adminSecEscaner'),
     notion: document.getElementById('adminSecNotion'),
@@ -3410,26 +4379,30 @@ function renderAdminKpis() {
   );
   const reembolsadas = state.adminCitas.filter((c) => c.estado === 'REEMBOLSADA');
 
-  const ingresosConfirmados = confirmadas.reduce((acc, c) => acc + Number(c.monto_total || 0), 0);
+  const ingresosCobrados = confirmadas.reduce((acc, c) => acc + getCitaPaidAmount(c), 0);
+  const saldosPorCobrar = confirmadas.reduce((acc, c) => acc + getCitaBalanceAmount(c), 0);
   const totalPorDevolver80 = pendientesReembolso.reduce(
     (acc, c) => acc + Number(c.monto_reembolso_80 || 0),
     0
   );
   const retenciones20Ganadas = [...pendientesReembolso, ...reembolsadas].reduce(
-    (acc, c) => acc + (Number(c.monto_total || 0) - Number(c.monto_reembolso_80 || 0)),
+    (acc, c) => acc + Math.max(0, getCitaPaidAmount(c) - Number(c.monto_reembolso_80 || 0)),
     0
   );
   const totalGastos = (state.adminExpenses || []).reduce(
     (acc, g) => acc + Number(g.monto_cop || 0),
     0
   );
-  const cajaNeta = ingresosConfirmados + retenciones20Ganadas - totalGastos;
+  const cajaNeta = ingresosCobrados + retenciones20Ganadas - totalGastos;
 
   document.getElementById('adminKpiGrid').innerHTML = `
     <div class="kpi-card">
-      <div class="kpi-label">Ingresos Confirmados</div>
-      <div class="kpi-value" style="color:#16794b;">${formatCOP(ingresosConfirmados)}</div>
-      <div style="font-size:0.78rem; color:#16794b;">${confirmadas.length} cita(s) · 🏁 ${completadasCount} completada(s)</div>
+      <div class="kpi-label">Ingresos Cobrados</div>
+      <div class="kpi-value" style="color:#16794b;">${formatCOP(ingresosCobrados)}</div>
+      <div style="font-size:0.78rem; color:#16794b;">
+        ${confirmadas.length} cita(s) · 🏁 ${completadasCount} completada(s)
+        ${saldosPorCobrar > 0 ? `<br /><strong style="color:#92400e;">⏳ Por cobrar en salón: ${formatCOP(saldosPorCobrar)}</strong>` : ''}
+      </div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Caja Neta (Ganancia Real)</div>
@@ -3568,7 +4541,9 @@ function renderAdminTurnosPorJornada() {
           ? `<div class="empty-state" style="padding:0.85rem;">Sin turnos en esta jornada</div>`
           : grupo.items
               .map((c) => {
-                const reembolso80 = c.monto_reembolso_80 || Math.round(c.monto_total * 0.8);
+                const paidAmt = getCitaPaidAmount(c);
+                const balAmt = getCitaBalanceAmount(c);
+                const reembolso80 = c.monto_reembolso_80 || Math.round((paidAmt || c.monto_total) * 0.8);
                 const payInfo = classifyPaymentMethod(c.metodo_pago);
                 const srvDisplay = formatAdminCitaServiceDisplay(c);
                 const waPhone = String(c.cliente_telefono || '').replace(/\D/g, '');
@@ -3577,7 +4552,9 @@ function renderAdminTurnosPorJornada() {
                     ? `https://wa.me/${waPhone.startsWith('57') ? waPhone : '57' + waPhone}`
                     : '#';
                 const isComp = Boolean(c.completada);
+                const isPendingCash = c.estado === 'PENDIENTE_APROBACION' || Boolean(c.es_solicitud_efectivo);
                 const canComplete = c.estado === 'CONFIRMADA' && !isComp;
+                const canReschedule = !isComp && (c.estado === 'CONFIRMADA' || c.estado === 'PENDIENTE_PAGO' || isPendingCash);
                 const badgeCls = isComp ? 'status-COMPLETADA' : `status-${escapeHtml(c.estado)}`;
                 const badgeText = isComp ? '🏁 COMPLETADA' : c.estado;
                 return `
@@ -3597,11 +4574,30 @@ function renderAdminTurnosPorJornada() {
                       <span><strong>${formatCOP(c.monto_total)}</strong> (80%: ${formatCOP(reembolso80)})</span>
                     </div>
                     ${
-                      canComplete
+                      balAmt > 0 && c.estado === 'CONFIRMADA'
+                        ? `<div style="font-size:0.76rem; color:#92400e; font-weight:700; margin-top:0.22rem;">Cobrado: ${formatCOP(paidAmt)} · ⏳ Saldo: ${formatCOP(balAmt)}</div>`
+                        : ''
+                    }
+                    ${
+                      canComplete || canReschedule || (c.estado === 'CONFIRMADA' && balAmt > 0)
                         ? `<div class="admin-item-actions" style="margin-top:0.45rem;">
-                             <button type="button" class="btn btn-success btn-sm" onclick="handleAdminCompleteCita('${escapeHtml(c.id)}')" title="Marcar turno atendido y limpiar de Notion Calendar">
-                               ✅ Completar y Limpiar Notion
-                             </button>
+                             ${
+                               c.estado === 'CONFIRMADA' && balAmt > 0
+                                 ? `<button type="button" class="btn btn-primary btn-sm" onclick="handleAdminCollectBalance('${escapeHtml(c.id)}')">💵 Cobrar Saldo (${formatCOP(balAmt)})</button>`
+                                 : ''
+                             }
+                             ${
+                               canReschedule
+                                 ? `<button type="button" class="btn btn-secondary btn-sm" onclick="openAdminRescheduleModal('${escapeHtml(c.id)}')">🗓️ Reagendar</button>`
+                                 : ''
+                             }
+                             ${
+                               canComplete
+                                 ? `<button type="button" class="btn btn-success btn-sm" onclick="handleAdminCompleteCita('${escapeHtml(c.id)}')" title="Marcar turno atendido y limpiar de Notion Calendar">
+                                      ✅ Completar y Limpiar Notion
+                                    </button>`
+                                 : ''
+                             }
                            </div>`
                         : ''
                     }
@@ -3642,14 +4638,18 @@ function renderAdminCitas() {
 
   container.innerHTML = lista
     .map((c) => {
-      const reembolso80 = c.monto_reembolso_80 || Math.round(c.monto_total * 0.8);
-      const retencion20 = c.monto_total - reembolso80;
+      const paidAmt = getCitaPaidAmount(c);
+      const balAmt = getCitaBalanceAmount(c);
+      const refundBase = paidAmt > 0 ? paidAmt : c.monto_total;
+      const reembolso80 = c.monto_reembolso_80 || Math.round(refundBase * 0.8);
+      const retencion20 = Math.max(0, refundBase - reembolso80);
       const payInfo = classifyPaymentMethod(c.metodo_pago);
       const srvDisplay = formatAdminCitaServiceDisplay(c);
       const isComp = Boolean(c.completada);
       const isPendingCash = c.estado === 'PENDIENTE_APROBACION' || Boolean(c.es_solicitud_efectivo);
       const canComplete = c.estado === 'CONFIRMADA' && !isComp;
-      const canCancel = !isComp && (c.estado === 'CONFIRMADA' || c.estado === 'PENDIENTE_PAGO');
+      const canCancel = !isComp && (c.estado === 'CONFIRMADA' || c.estado === 'PENDIENTE_PAGO' || isPendingCash);
+      const canReschedule = !isComp && (c.estado === 'CONFIRMADA' || c.estado === 'PENDIENTE_PAGO' || isPendingCash);
       const canConfirmManual = c.estado === 'PENDIENTE_PAGO' && !isPendingCash;
       const canMarkRefunded = c.estado === 'REEMBOLSO_MANUAL_PENDIENTE';
       const badgeCls = isComp
@@ -3671,9 +4671,19 @@ function renderAdminCitas() {
             </div>
           </div>
           <div>${srvDisplay.icon} <strong>${escapeHtml(srvDisplay.label)}</strong> · 🗓️ ${escapeHtml(formatDateTimeLocal(c.fecha_hora_inicio))}</div>
-          <div>💳 Total (100%): <strong>${formatCOP(c.monto_total)}</strong> | Retención (20%): <strong>${formatCOP(retencion20)}</strong> | Reembolso (80%): <strong style="color:#185170;">${formatCOP(reembolso80)}</strong></div>
+          <div>💳 Total: <strong>${formatCOP(c.monto_total)}</strong> | Cobrado: <strong style="color:#137333;">${formatCOP(paidAmt)}</strong>${balAmt > 0 ? ` | <strong style="color:#92400e;">⏳ Saldo: ${formatCOP(balAmt)}</strong>` : ''} | Reembolso 80%: <strong style="color:#185170;">${formatCOP(reembolso80)}</strong> (Ret. ${formatCOP(retencion20)})</div>
           <div style="font-size:0.76rem; color:#687082;">Ref: <code>${escapeHtml(c.wompi_reference || 'N/A')}</code> · Nota/Tx: <code>${escapeHtml(c.wompi_transaction_id || 'Pendiente')}</code></div>
           <div class="admin-item-actions">
+            ${
+              c.estado === 'CONFIRMADA' && balAmt > 0
+                ? `<button type="button" class="btn btn-primary btn-sm" onclick="handleAdminCollectBalance('${escapeHtml(c.id)}')">💵 Cobrar Saldo (${formatCOP(balAmt)})</button>`
+                : ''
+            }
+            ${
+              canReschedule
+                ? `<button type="button" class="btn btn-secondary btn-sm" onclick="openAdminRescheduleModal('${escapeHtml(c.id)}')">🗓️ Reagendar</button>`
+                : ''
+            }
             ${
               canComplete
                 ? `<button type="button" class="btn btn-success btn-sm" onclick="handleAdminCompleteCita('${escapeHtml(c.id)}')">✅ Completar (Limpiar Notion)</button>`
@@ -3786,26 +4796,28 @@ function renderAdminServices() {
   container.innerHTML = state.adminServicios
     .map((s) => {
       const isMaint = isMaintenanceServiceObj(s);
+      const isCustom = isCustomServiceObj(s);
+      const isInternalSpecial = (isMaint || isCustom) && s.precio_cop <= 0;
       const reembolso80 = Math.round(s.precio_cop * 0.8);
       return `
-        <div class="admin-item" style="opacity:${isMaint || s.activo ? '1' : '0.6'}">
+        <div class="admin-item" style="opacity:${isInternalSpecial || s.activo ? '1' : '0.6'}">
           <div class="admin-item-header">
             <div>
               <span class="service-cat-tag">${escapeHtml(s.categoria || 'General')}</span>
-              <strong>${isMaint ? '🛠️ ' : ''}${escapeHtml(s.nombre)}</strong>
+              <strong>${isMaint ? '🛠️ ' : isCustom ? '✨ ' : ''}${escapeHtml(s.nombre)}</strong>
             </div>
-            <strong>${isMaint && s.precio_cop <= 0 ? 'Valor según cotización' : formatCOP(s.precio_cop)} (${s.duracion_minutos} min)</strong>
+            <strong>${isInternalSpecial ? 'Valor según cotización' : formatCOP(s.precio_cop)} (${s.duracion_minutos} min)</strong>
           </div>
           <div style="font-size:0.8rem; color:#687082;">${escapeHtml(s.descripcion)}</div>
           <div style="font-size:0.76rem; margin-top:0.25rem;">
             ${
-              isMaint && s.precio_cop <= 0
+              isInternalSpecial
                 ? 'Estado: <strong>🛠️ Servicio Interno (Citas manuales & Cotizador)</strong>'
                 : `Estado: <strong>${s.activo ? 'Activo' : 'Inactivo'}</strong> · Reembolso 80%: ${formatCOP(reembolso80)}`
             }
           </div>
           ${
-            isMaint && s.precio_cop <= 0
+            isInternalSpecial
               ? ''
               : `
                 <div class="admin-item-actions">
@@ -4081,11 +5093,12 @@ function renderOcrDrafts() {
 
   const mantSrv = getMaintenanceServiceFromAdmin();
   const mantVal = mantSrv ? String(mantSrv.id) : 'MANTENIMIENTO';
-  const activos = state.adminServicios.filter((s) => s.activo === 1 && !isMaintenanceServiceObj(s));
+  const isSpecial = (s) => isMaintenanceServiceObj(s) || isCustomServiceObj(s);
+  const activos = state.adminServicios.filter((s) => s.activo === 1 && !isSpecial(s));
   const srvLista =
     activos.length > 0
       ? activos
-      : state.adminServicios.filter((s) => !isMaintenanceServiceObj(s));
+      : state.adminServicios.filter((s) => !isSpecial(s));
 
   container.innerHTML = state.ocrDrafts
     .map((draft, idx) => {
@@ -4208,7 +5221,10 @@ function removeOcrDraft(idx) {
 
 function addEmptyOcrRow() {
   const firstSrv =
-    state.adminServicios.find((s) => s.activo === 1 && !isMaintenanceServiceObj(s)) ||
+    state.adminServicios.find(
+      (s) => s.activo === 1 && !isMaintenanceServiceObj(s) && !isCustomServiceObj(s)
+    ) ||
+    state.adminServicios.find((s) => !isMaintenanceServiceObj(s) && !isCustomServiceObj(s)) ||
     state.adminServicios[0];
   state.ocrDrafts.push({
     _uid: `manual_${Date.now()}`,
@@ -4382,10 +5398,54 @@ function onQuoteMaintenanceTypeChange() {
   }
 }
 
+async function handleQuotePhotoSelected(event) {
+  const file = event?.target?.files?.[0];
+  if (!file) return;
+  const hint = document.getElementById('quotePhotoHint');
+  const wrap = document.getElementById('quotePhotoPreviewWrap');
+  const imgEl = document.getElementById('quotePhotoPreview');
+  try {
+    if (hint) hint.textContent = 'Optimizando imagen...';
+    const full = await compressImageForOcr(file, 900, 0.82);
+    const thumb = await compressImageForOcr(file, 420, 0.72);
+    const previewDataUrl = `data:image/jpeg;base64,${thumb.base64}`;
+    state.quotePhotoData = {
+      image_base64: full.base64,
+      mime_type: full.mimeType || 'image/jpeg',
+      foto_preview_data_url: previewDataUrl.length < 175000 ? previewDataUrl : '',
+    };
+    if (imgEl) imgEl.src = previewDataUrl;
+    if (wrap) wrap.classList.remove('hidden');
+    if (hint) hint.textContent = 'Foto lista para análisis IA';
+  } catch (err) {
+    clearQuotePhoto();
+    alert(`No pudimos procesar la foto: ${err.message || 'archivo no válido'}`);
+  }
+}
+
+function clearQuotePhoto() {
+  state.quotePhotoData = null;
+  const input = document.getElementById('quotePhotoInput');
+  if (input) input.value = '';
+  const wrap = document.getElementById('quotePhotoPreviewWrap');
+  if (wrap) wrap.classList.add('hidden');
+  const imgEl = document.getElementById('quotePhotoPreview');
+  if (imgEl) imgEl.src = '';
+  const hint = document.getElementById('quotePhotoHint');
+  if (hint) hint.textContent = 'Opcional: nuestra IA calcula un estimado al instante';
+}
+
 async function handleQuoteSubmit(event) {
   event.preventDefault();
   const btn = document.getElementById('btnQuoteSubmit');
   const box = document.getElementById('quoteResultBox');
+
+  const termsChk = document.getElementById('chkQuoteTerms');
+  if (termsChk && !termsChk.checked) {
+    box.classList.remove('hidden');
+    box.innerHTML = `<div class="alert-error">Por favor acepta la política de privacidad para enviar tu cotización.</div>`;
+    return;
+  }
 
   const categoria = document.getElementById('quoteCategoria').value;
   const isMaint = String(categoria || '').toLowerCase().includes('mantenimiento');
@@ -4408,10 +5468,20 @@ async function handleQuoteSubmit(event) {
     cliente_telefono: document.getElementById('quoteTelefono').value.trim(),
     descripcion_diseno: document.getElementById('quoteDescripcion').value.trim(),
     fecha_tentativa: document.getElementById('quoteFecha').value.trim(),
+    terminos_aceptados: true,
+    ...(state.quotePhotoData
+      ? {
+          image_base64: state.quotePhotoData.image_base64,
+          mime_type: state.quotePhotoData.mime_type,
+          foto_preview_data_url: state.quotePhotoData.foto_preview_data_url || undefined,
+        }
+      : {}),
   };
 
   btn.disabled = true;
-  btn.textContent = 'Enviando cotización y avisando a nuestra especialista...';
+  btn.textContent = state.quotePhotoData
+    ? 'Analizando foto con IA y avisando a nuestra especialista...'
+    : 'Enviando cotización y avisando a nuestra especialista...';
   box.classList.add('hidden');
 
   try {
@@ -4426,13 +5496,15 @@ async function handleQuoteSubmit(event) {
     }
 
     document.getElementById('quoteForm').reset();
+    clearQuotePhoto();
     onQuoteCategoryChange();
     box.classList.remove('hidden');
     box.innerHTML = `
       <strong>✨ ¡Cotización enviada con éxito!</strong>
       <p style="margin-top:0.35rem;">${escapeHtml(data.mensaje)}</p>
+      ${data.analisis_ia ? `<p style="margin-top:0.3rem; font-size:0.8rem;">🤖 <strong>Análisis IA de tu foto:</strong> ${escapeHtml(data.analisis_ia)}</p>` : ''}
       <p style="margin-top:0.3rem; font-size:0.8rem;">💰 <strong>${escapeHtml(data.estimado_orientativo)}</strong></p>
-      <p style="margin-top:0.35rem; font-size:0.78rem;">¿Tienes foto actual o de inspiración? Puedes enviarla directo a nuestro WhatsApp: <a href="https://wa.me/573124597896" target="_blank" rel="noopener" style="color:var(--pink-700); font-weight:700;">+57 312 459 7896</a></p>
+      <p style="margin-top:0.35rem; font-size:0.78rem;">¿Tienes otra foto de inspiración? Puedes enviarla directo a nuestro WhatsApp: <a href="https://wa.me/573124597896" target="_blank" rel="noopener" style="color:var(--pink-700); font-weight:700;">+57 312 459 7896</a></p>
     `;
   } catch (err) {
     box.classList.remove('hidden');
@@ -4445,10 +5517,15 @@ async function handleQuoteSubmit(event) {
 
 function linkifySafeText(rawText) {
   const escaped = escapeHtml(rawText).replace(/\n/g, '<br />');
-  return escaped.replace(
-    /(https:\/\/[^\s<]+)/g,
-    '<a href="$1" target="_blank" rel="noopener" style="color:var(--pink-700); font-weight:700; text-decoration:underline;">$1</a>'
-  );
+  return escaped.replace(/https:\/\/[^\s<]+/g, (full) => {
+    let url = full;
+    let trail = '';
+    while (/[).,;!?\]']$/.test(url)) {
+      trail = url.slice(-1) + trail;
+      url = url.slice(0, -1);
+    }
+    return `<a href="${url}" target="_blank" rel="noopener" style="color:var(--pink-700); font-weight:700; text-decoration:underline;">${url}</a>${trail}`;
+  });
 }
 
 async function handleWebChatSubmit(event) {

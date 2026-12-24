@@ -24,9 +24,9 @@ export interface AgendaOcrResult {
 }
 
 const OCR_GEMINI_MODELS = [
-  'gemini-3.8-flash',
-  'gemini-flash-lite-latest',
-  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-flash-latest',
+  'gemini-2.5-flash-lite',
 ];
 
 function buildMonthCalendarGuide(referenceMonthYm: string): string {
@@ -240,10 +240,13 @@ DEVUELVE EXCLUSIVAMENTE JSON VÁLIDO con esta estructura exacta (sin texto extra
 
   for (const model of OCR_GEMINI_MODELS) {
     try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${env.GEMINI_API_KEY}`;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': env.GEMINI_API_KEY,
+        },
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(22000),
       });

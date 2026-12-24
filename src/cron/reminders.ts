@@ -3,6 +3,7 @@ import {
   CitaConServicioRow,
   Env,
   formatCOP,
+  isCompletedCita,
   NOMBRE_OFICIAL_NEGOCIO,
 } from '../types';
 import { notifyAdminPhonesText, sendWhatsAppTemplate } from '../services/whatsapp';
@@ -13,7 +14,10 @@ import {
   syncNotionBidirectional,
   NotionSyncSummary,
 } from '../services/notion';
-import { cancelExpiredUnpaidCitas } from '../services/availability';
+import {
+  cancelExpiredUnpaidCitas,
+  formatBogotaDateTimeReadable,
+} from '../services/availability';
 
 export interface RemindersExecutionSummary {
   checkedCount: number;
@@ -85,11 +89,8 @@ function detectMaintenanceCadence(
 /**
  * Ejecuta la tarea programada (Cron Trigger) para enviar:
  * 0. Auto-cancelación de turnos PENDIENTE_PAGO con más de 6 horas sin pago.
- * 1. Recordatorios automáticos de 24 horas y 2 horas a citas próximas CONFIRMADA.
- * 2. Recordatorios automáticos de mantenimiento post-cita:
- *    - 25 días después para Manicura / Pedicura / Uñas
- *    - 30 días después para Cabello / Capilar / Colorimetría / Keratina
- *    Inyectando el contexto en `chat_sesiones` para que el Bot recuerde el servicio cuando la clienta confirme.
+ * 1. Recordatorios automáticos de 24 horas y 2 horas a citas próximas CONFIRMADA (no completadas).
+ * 2. Recordatorios automáticos de mantenimiento post-cita (omitidos si ya agendó cita posterior).
  */
 export async function processScheduledReminders(
   env: Env
@@ -130,7 +131,7 @@ export async function processScheduledReminders(
     .bind(nowIso, in25HoursIso)
     .all<CitaConServicioRow>();
 
-  const citas = results || [];
+  const citas = (results || []).filter((c) => !isCompletedCita(c));
   let sent24hCount = 0;
   let sent2hCount = 0;
 
@@ -138,6 +139,7 @@ export async function processScheduledReminders(
     const startMs = new Date(cita.fecha_hora_inicio).getTime();
     const diffHours = (startMs - now.getTime()) / (1000 * 60 * 60);
     const servicioNombre = cita.servicio_nombre || `Servicio #${cita.servicio_id}`;
+    const fechaLegible = formatBogotaDateTimeReadable(cita.fecha_hora_inicio);
     const reembolso80Str = formatCOP(cita.monto_reembolso_80);
     const { url: linkGestionCita } = await buildClientCitaUrl(env, cita.id);
 
@@ -145,19 +147,19 @@ export async function processScheduledReminders(
     if (cita.recordatorio_2h === 0 && diffHours > 0 && diffHours <= 2.5) {
       const textoCliente2h =
         `⏰ *Recordatorio 2 Horas - ${NOMBRE_OFICIAL_NEGOCIO}*\n` +
-        `Hola *${cita.cliente_nombre}*, tu cita bajo reserva de *${servicioNombre}* es hoy en aproximadamente 2 horas (${cita.fecha_hora_inicio}).\n` +
+        `Hola *${cita.cliente_nombre}*, tu cita bajo reserva de *${servicioNombre}* es hoy (${fechaLegible}).\n` +
         `📍 *Ubicación:* ${UBICACION_ATENCION}\n` +
         `🔗 *Tu reserva:* ${linkGestionCita}\n` +
         `📌 *Política de cancelación:* En caso de cancelación se retiene el 20% por gastos administrativos y se reembolsa el 80% (${reembolso80Str}).`;
 
-      await sendWhatsAppTemplate(
+      const sendRes2h = await sendWhatsAppTemplate(
         env,
         cita.cliente_telefono,
         'recordatorio_cita_2h',
         [
           cita.cliente_nombre,
           servicioNombre,
-          cita.fecha_hora_inicio,
+          fechaLegible,
           UBICACION_ATENCION,
           reembolso80Str,
         ],
@@ -165,16 +167,18 @@ export async function processScheduledReminders(
         textoCliente2h
       );
 
-      await notifyAdminPhonesText(
-        env,
-        `🔔 *[${NOMBRE_OFICIAL_NEGOCIO} - Cita en 2h]*\nCliente: ${cita.cliente_nombre} (${cita.cliente_telefono})\nServicio: ${servicioNombre}\nInicio: ${cita.fecha_hora_inicio}\nID Cita: ${cita.id}`
-      );
+      if (sendRes2h.ok) {
+        await notifyAdminPhonesText(
+          env,
+          `🔔 *[${NOMBRE_OFICIAL_NEGOCIO} - Cita en 2h]*\nCliente: ${cita.cliente_nombre} (${cita.cliente_telefono})\nServicio: ${servicioNombre}\nInicio: ${fechaLegible}\nID Cita: ${cita.id}`
+        );
 
-      await env.DB.prepare('UPDATE citas SET recordatorio_2h = 1 WHERE id = ?1')
-        .bind(cita.id)
-        .run();
+        await env.DB.prepare('UPDATE citas SET recordatorio_2h = 1 WHERE id = ?1')
+          .bind(cita.id)
+          .run();
 
-      sent2hCount++;
+        sent2hCount++;
+      }
       continue;
     }
 
@@ -182,19 +186,19 @@ export async function processScheduledReminders(
     if (cita.recordatorio_24h === 0 && diffHours > 2.5 && diffHours <= 25) {
       const textoCliente24h =
         `📅 *Recordatorio 24 Horas - ${NOMBRE_OFICIAL_NEGOCIO}*\n` +
-        `Hola *${cita.cliente_nombre}*, te recordamos tu cita confirmada de *${servicioNombre}* para mañana (${cita.fecha_hora_inicio}).\n` +
+        `Hola *${cita.cliente_nombre}*, te recordamos tu cita confirmada de *${servicioNombre}* para ${fechaLegible}.\n` +
         `📍 *Ubicación:* ${UBICACION_ATENCION}\n` +
-        `🔗 *Ver o cancelar tu reserva:* ${linkGestionCita}\n` +
+        `🔗 *Ver, reagendar o gestionar tu reserva:* ${linkGestionCita}\n` +
         `📌 *Política obligatoria del 80%:* Si necesitas cancelar, se retiene el 20% por gastos administrativos y reserva de agenda, y tu reembolso del 80% equivale a ${reembolso80Str}.`;
 
-      await sendWhatsAppTemplate(
+      const sendRes24h = await sendWhatsAppTemplate(
         env,
         cita.cliente_telefono,
         'recordatorio_cita_24h',
         [
           cita.cliente_nombre,
           servicioNombre,
-          cita.fecha_hora_inicio,
+          fechaLegible,
           UBICACION_ATENCION,
           reembolso80Str,
         ],
@@ -202,16 +206,18 @@ export async function processScheduledReminders(
         textoCliente24h
       );
 
-      await notifyAdminPhonesText(
-        env,
-        `📅 *[${NOMBRE_OFICIAL_NEGOCIO} - Recordatorio 24h Enviado]*\nCliente: ${cita.cliente_nombre} (${cita.cliente_telefono})\nServicio: ${servicioNombre}\nInicio: ${cita.fecha_hora_inicio}\nID Cita: ${cita.id}`
-      );
+      if (sendRes24h.ok) {
+        await notifyAdminPhonesText(
+          env,
+          `📅 *[${NOMBRE_OFICIAL_NEGOCIO} - Recordatorio 24h Enviado]*\nCliente: ${cita.cliente_nombre} (${cita.cliente_telefono})\nServicio: ${servicioNombre}\nInicio: ${fechaLegible}\nID Cita: ${cita.id}`
+        );
 
-      await env.DB.prepare('UPDATE citas SET recordatorio_24h = 1 WHERE id = ?1')
-        .bind(cita.id)
-        .run();
+        await env.DB.prepare('UPDATE citas SET recordatorio_24h = 1 WHERE id = ?1')
+          .bind(cita.id)
+          .run();
 
-      sent24hCount++;
+        sent24hCount++;
+      }
     }
   }
 
@@ -252,8 +258,21 @@ export async function processScheduledReminders(
     const daysSinceCita =
       (now.getTime() - new Date(pastCita.fecha_hora_inicio).getTime()) / (1000 * 60 * 60 * 24);
 
-    // Enviar exactamente al cumplir los 25 días (uñas) o 30 días (cabello), con ventana de 2 días de tolerancia
     if (daysSinceCita < cadence.days || daysSinceCita > cadence.days + 2) {
+      continue;
+    }
+
+    // Si la clienta ya agendó o tuvo otra cita más reciente, omitir recordatorio redundante
+    const newerBooking = await env.DB.prepare(
+      `SELECT id FROM citas
+       WHERE (cliente_telefono = ?1 OR cliente_telefono = ?2)
+         AND fecha_hora_inicio > ?3
+         AND estado IN ('CONFIRMADA', 'PENDIENTE_APROBACION')
+       LIMIT 1`
+    )
+      .bind(fullPhone, fullPhone.replace(/^57/, ''), pastCita.fecha_hora_inicio)
+      .first<{ id: string }>();
+    if (newerBooking) {
       continue;
     }
 

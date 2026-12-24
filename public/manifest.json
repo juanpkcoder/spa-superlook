@@ -12,7 +12,13 @@
       "src": "/assets/logo-superlook-256.jpg",
       "sizes": "256x256",
       "type": "image/jpeg",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "/assets/logo-superlook-256.jpg",
+      "sizes": "256x256",
+      "type": "image/jpeg",
+      "purpose": "maskable"
     },
     {
       "src": "/assets/logo-superlook.svg",

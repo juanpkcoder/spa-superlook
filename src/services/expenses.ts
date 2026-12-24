@@ -1,5 +1,6 @@
 import { ChatSesionRow, Env } from '../types';
 import { getTodayBogotaYmd } from './availability';
+import { ensurePlatformTables } from './db-init';
 
 export const EXPENSES_STORAGE_KEY = '__GASTOS_CAJA__';
 
@@ -22,52 +23,85 @@ interface StoredExpensesDoc {
 }
 
 const ALLOWED_METHODS: ExpensePaymentMethod[] = ['EFECTIVO', 'QR', 'TRANSFERENCIA', 'TARJETA'];
+const migratedDbs = new WeakSet<object>();
 
-async function readExpensesDoc(db: D1Database): Promise<StoredExpensesDoc> {
+/**
+ * Migra una sola vez los gastos legados guardados en chat_sesiones.__GASTOS_CAJA__
+ * hacia la tabla relacional `gastos_caja` sin pérdida ni sobrescritura.
+ */
+async function ensureExpensesMigrated(env: Env): Promise<void> {
+  await ensurePlatformTables(env);
+  const dbKey = env.DB as unknown as object;
+  if (migratedDbs.has(dbKey)) return;
+
   try {
-    const row = await db
-      .prepare('SELECT historial_json FROM chat_sesiones WHERE telefono = ?1')
+    const legacy = await env.DB.prepare(
+      'SELECT historial_json FROM chat_sesiones WHERE telefono = ?1'
+    )
       .bind(EXPENSES_STORAGE_KEY)
       .first<Pick<ChatSesionRow, 'historial_json'>>();
 
-    if (row?.historial_json) {
-      const parsed = JSON.parse(row.historial_json) as Partial<StoredExpensesDoc>;
+    if (legacy?.historial_json) {
+      const parsed = JSON.parse(legacy.historial_json) as Partial<StoredExpensesDoc>;
       const items = Array.isArray(parsed.items) ? parsed.items : [];
-      const seq = typeof parsed.seq === 'number' && parsed.seq >= 100 ? parsed.seq : 100 + items.length;
-      return { seq, items };
+      for (const item of items) {
+        if (!item?.id || !item?.fecha_ymd || !item?.concepto) continue;
+        const metodo = ALLOWED_METHODS.includes(String(item.metodo_pago || '').toUpperCase() as ExpensePaymentMethod)
+          ? (String(item.metodo_pago).toUpperCase() as ExpensePaymentMethod)
+          : 'EFECTIVO';
+        await env.DB.prepare(
+          `INSERT INTO gastos_caja (id, fecha_ymd, categoria, concepto, monto_cop, metodo_pago, nota, created_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+           ON CONFLICT(id) DO NOTHING`
+        )
+          .bind(
+            String(item.id).slice(0, 64),
+            String(item.fecha_ymd).slice(0, 10),
+            String(item.categoria || 'Insumos / Productos').slice(0, 80),
+            String(item.concepto).slice(0, 180),
+            Math.max(0, Math.round(Number(item.monto_cop || 0))),
+            metodo,
+            item.nota ? String(item.nota).slice(0, 220) : null,
+            String(item.created_at || new Date().toISOString())
+          )
+          .run();
+      }
     }
-  } catch {
-    // Fallback a documento vacío
+    migratedDbs.add(dbKey);
+  } catch (err) {
+    console.error('[Gastos] Aviso en migración automática:', err);
   }
-  return { seq: 100, items: [] };
-}
-
-async function saveExpensesDoc(db: D1Database, doc: StoredExpensesDoc): Promise<void> {
-  // Conservar hasta los últimos 600 gastos para mantener ligera la fila JSON
-  const trimmedItems = doc.items.length > 600 ? doc.items.slice(0, 600) : doc.items;
-  const nowIso = new Date().toISOString();
-  await db
-    .prepare(
-      `INSERT INTO chat_sesiones (telefono, historial_json, updated_at)
-       VALUES (?1, ?2, ?3)
-       ON CONFLICT(telefono) DO UPDATE SET
-         historial_json = excluded.historial_json,
-         updated_at = excluded.updated_at`
-    )
-    .bind(
-      EXPENSES_STORAGE_KEY,
-      JSON.stringify({ seq: doc.seq, items: trimmedItems }),
-      nowIso
-    )
-    .run();
 }
 
 export async function listExpenses(env: Env): Promise<ExpenseRecord[]> {
-  const doc = await readExpensesDoc(env.DB);
-  return [...doc.items].sort((a, b) => {
-    if (a.fecha_ymd !== b.fecha_ymd) return b.fecha_ymd.localeCompare(a.fecha_ymd);
-    return b.created_at.localeCompare(a.created_at);
-  });
+  await ensureExpensesMigrated(env);
+  const { results } = await env.DB.prepare(
+    `SELECT id, fecha_ymd, categoria, concepto, monto_cop, metodo_pago, nota, created_at
+     FROM gastos_caja
+     ORDER BY fecha_ymd DESC, created_at DESC`
+  ).all<{
+    id: string;
+    fecha_ymd: string;
+    categoria: string;
+    concepto: string;
+    monto_cop: number;
+    metodo_pago: string;
+    nota: string | null;
+    created_at: string;
+  }>();
+
+  return (results || []).map((row) => ({
+    id: row.id,
+    fecha_ymd: row.fecha_ymd,
+    categoria: row.categoria,
+    concepto: row.concepto,
+    monto_cop: Number(row.monto_cop || 0),
+    metodo_pago: ALLOWED_METHODS.includes(row.metodo_pago as ExpensePaymentMethod)
+      ? (row.metodo_pago as ExpensePaymentMethod)
+      : 'EFECTIVO',
+    ...(row.nota ? { nota: row.nota } : {}),
+    created_at: row.created_at,
+  }));
 }
 
 function parseCopInput(raw: unknown): number {
@@ -83,6 +117,12 @@ function parseCopInput(raw: unknown): number {
   return Number(cleaned.replace(/,/g, ''));
 }
 
+function generateExpenseId(): string {
+  const ts = Date.now().toString(36).toUpperCase().slice(-5);
+  const rand = crypto.randomUUID().slice(0, 4).toUpperCase();
+  return `GAS-${ts}${rand}`;
+}
+
 export async function createExpense(
   env: Env,
   input: {
@@ -94,6 +134,7 @@ export async function createExpense(
     nota?: string;
   }
 ): Promise<{ ok: boolean; gasto?: ExpenseRecord; error?: string }> {
+  await ensureExpensesMigrated(env);
   const concepto = String(input.concepto || '').trim();
   const categoria = String(input.categoria || 'Insumos / Productos').trim() || 'Insumos / Productos';
   const fechaYmd = String(input.fecha_ymd || getTodayBogotaYmd()).trim();
@@ -112,10 +153,8 @@ export async function createExpense(
     return { ok: false, error: 'Ingresa un valor válido en pesos colombianos (mínimo $100 COP).' };
   }
 
-  const doc = await readExpensesDoc(env.DB);
-  const nextSeq = doc.seq + 1;
   const gasto: ExpenseRecord = {
-    id: `GAS-${nextSeq}`,
+    id: generateExpenseId(),
     fecha_ymd: fechaYmd,
     categoria: categoria.slice(0, 80),
     concepto: concepto.slice(0, 180),
@@ -125,9 +164,21 @@ export async function createExpense(
     created_at: new Date().toISOString(),
   };
 
-  doc.seq = nextSeq;
-  doc.items.unshift(gasto);
-  await saveExpensesDoc(env.DB, doc);
+  await env.DB.prepare(
+    `INSERT INTO gastos_caja (id, fecha_ymd, categoria, concepto, monto_cop, metodo_pago, nota, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`
+  )
+    .bind(
+      gasto.id,
+      gasto.fecha_ymd,
+      gasto.categoria,
+      gasto.concepto,
+      gasto.monto_cop,
+      gasto.metodo_pago,
+      gasto.nota || null,
+      gasto.created_at
+    )
+    .run();
 
   return { ok: true, gasto };
 }
@@ -136,19 +187,19 @@ export async function deleteExpense(
   env: Env,
   expenseId: string
 ): Promise<{ ok: boolean; deleted: boolean; error?: string }> {
+  await ensureExpensesMigrated(env);
   const cleanId = String(expenseId || '').trim().toUpperCase();
   if (!cleanId) {
     return { ok: false, deleted: false, error: 'ID de gasto inválido.' };
   }
 
-  const doc = await readExpensesDoc(env.DB);
-  const before = doc.items.length;
-  doc.items = doc.items.filter((item) => item.id.toUpperCase() !== cleanId);
+  const res = await env.DB.prepare('DELETE FROM gastos_caja WHERE UPPER(id) = ?1')
+    .bind(cleanId)
+    .run();
 
-  if (doc.items.length === before) {
+  if ((res.meta?.changes ?? 0) === 0) {
     return { ok: false, deleted: false, error: 'Gasto no encontrado.' };
   }
 
-  await saveExpensesDoc(env.DB, doc);
   return { ok: true, deleted: true };
 }

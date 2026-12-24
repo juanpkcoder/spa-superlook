@@ -1,0 +1,38 @@
+name: Hourly Appointment Reminders (Spa Superlook)
+
+on:
+  schedule:
+    # Ejecuta cada hora al minuto 5 (UTC) para recordatorios de 24h, 2h y mantenimiento 25d/30d
+    - cron: '5 * * * *'
+  workflow_dispatch:
+
+jobs:
+  trigger-reminders:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Call /api/cron/reminders
+        env:
+          DASHBOARD_URL: ${{ vars.DASHBOARD_URL || 'https://spa-superlook.vercel.app' }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$CRON_SECRET" ]; then
+            echo "::warning::CRON_SECRET no está configurado en GitHub Secrets. Configúralo para activar los recordatorios automáticos por hora."
+            exit 0
+          fi
+
+          BASE_URL="${DASHBOARD_URL%/}"
+          echo "Disparando recordatorios en ${BASE_URL}/api/cron/reminders..."
+          HTTP_STATUS=$(curl -sS -o /tmp/cron_response.txt -w "%{http_code}" \
+            -X POST "${BASE_URL}/api/cron/reminders" \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            -H "Content-Type: application/json" \
+            --max-time 60)
+
+          cat /tmp/cron_response.txt
+          echo ""
+          echo "HTTP status: ${HTTP_STATUS}"
+          if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
+            echo "::error::El endpoint de recordatorios respondió con HTTP ${HTTP_STATUS}"
+            exit 1
+          fi

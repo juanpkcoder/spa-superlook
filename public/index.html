@@ -122,8 +122,17 @@
 
           <form id="bookingForm" onsubmit="handleBookingSubmit(event)">
             <div class="form-group">
-              <label for="selectServicio">Tratamiento Seleccionado</label>
+              <label for="selectServicio">Tratamiento Principal</label>
               <select id="selectServicio" class="form-control" onchange="onServiceSelectChange()" required></select>
+              <div id="comboBuilderBox" class="combo-builder-box">
+                <div id="selectedComboList" class="combo-chips-list"></div>
+                <div class="combo-add-row">
+                  <select id="comboAddServiceSelect" class="form-control select-sm" aria-label="Agregar otro servicio en combo">
+                    <option value="">➕ Combinar con otro servicio (opcional, máx. 4)...</option>
+                  </select>
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="addComboServiceFromSelect()">Agregar</button>
+                </div>
+              </div>
             </div>
 
             <div class="form-row">
@@ -133,7 +142,7 @@
               </div>
               <div class="form-group">
                 <label for="inputTelefono">Tu WhatsApp</label>
-                <input type="tel" id="inputTelefono" class="form-control" placeholder="Ej: 3102319617" required />
+                <input type="tel" id="inputTelefono" class="form-control" placeholder="Ej: 3001234567" required />
               </div>
             </div>
 
@@ -167,14 +176,30 @@
                 </button>
               </div>
               <input type="hidden" id="selectPasarela" value="BOLD" />
+              <div id="depositModeToggle" class="deposit-mode-toggle hidden" role="radiogroup" aria-label="Modalidad de pago online">
+                <button type="button" class="deposit-pill active" data-modalidad="TOTAL" onclick="selectBookingModalidadPago('TOTAL')">
+                  💯 Pagar 100% Hoy
+                </button>
+                <button type="button" class="deposit-pill" data-modalidad="ABONO_30" onclick="selectBookingModalidadPago('ABONO_30')">
+                  💰 Abonar 30% Hoy · Saldo en Salón
+                </button>
+              </div>
             </div>
 
-            <!-- Resumen financiero dinámico (Online 80%/20% o Solicitud Efectivo) -->
+            <!-- Resumen financiero dinámico (Online 100%, Abono 30% o Solicitud Efectivo) -->
             <div class="financial-breakdown" id="bookingBreakdown">
               <div id="breakdownOnlineSection">
                 <div class="breakdown-row">
-                  <span>Valor de la reserva (100% anticipado):</span>
+                  <span id="lblTotalTitle">Valor total del servicio:</span>
                   <strong id="lblTotal100">$ 0</strong>
+                </div>
+                <div class="breakdown-row hidden" id="rowAbonoHoy">
+                  <span>Abono para apartar turno hoy (30%):</span>
+                  <strong id="lblAbonoHoy" style="color:var(--pink-700);">$ 0</strong>
+                </div>
+                <div class="breakdown-row hidden" id="rowSaldoSalon">
+                  <span>Saldo pendiente a pagar en el salón:</span>
+                  <strong id="lblSaldoSalon">$ 0</strong>
                 </div>
                 <div class="breakdown-row">
                   <span>Retención administrativa si cancelas (20%):</span>
@@ -184,8 +209,8 @@
                   <span>Reembolso garantizado si cancelas (80%):</span>
                   <strong id="lblReembolso80">$ 0</strong>
                 </div>
-                <div class="policy-micro-note">
-                  🚀 Al confirmar te redirigimos directo a la pasarela desde esta página. Política Spa Superlook: toda cancelación reembolsa el 80% y retiene el 20%.
+                <div class="policy-micro-note" id="onlinePolicyNote">
+                  🚀 Al confirmar te redirigimos directo a la pasarela desde esta página. Política Spa Superlook: toda cancelación reembolsa el 80% y retiene el 20% sobre el valor pagado.
                 </div>
               </div>
               <div id="breakdownCashSection" class="hidden">
@@ -202,6 +227,15 @@
                 </div>
               </div>
             </div>
+
+            <label class="checkbox-inline legal-terms-check" for="chkBookingTerms">
+              <input type="checkbox" id="chkBookingTerms" required />
+              <span>
+                Acepto el tratamiento de mis datos (Ley 1581 Habeas Data), la
+                <a href="/privacidad.html" target="_blank" rel="noopener">Política de Privacidad</a>
+                y la política de cancelación <strong>80% reembolso / 20% retención</strong> sobre lo pagado.
+              </span>
+            </label>
 
             <button type="submit" id="btnSubmitBooking" class="btn btn-primary btn-block btn-animated">
               <span>💳 Confirmar Turno e Ir Directo al Pago</span>
@@ -348,6 +382,33 @@
             <label for="quoteFecha">Fecha tentativa (Opcional)</label>
             <input type="text" id="quoteFecha" class="form-control" placeholder="Ej: Este sábado en la mañana" />
           </div>
+          <div class="form-group">
+            <label for="quotePhotoInput">Foto de referencia de uñas o cabello (Opcional · Análisis IA)</label>
+            <div class="quote-photo-row">
+              <input
+                type="file"
+                id="quotePhotoInput"
+                accept="image/*"
+                class="hidden"
+                onchange="handleQuotePhotoSelected(event)"
+              />
+              <button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById('quotePhotoInput').click()">
+                📷 Subir Foto de Referencia
+              </button>
+              <span id="quotePhotoHint" class="field-micro-hint" style="margin:0;">Opcional: nuestra IA calcula un estimado al instante</span>
+            </div>
+            <div id="quotePhotoPreviewWrap" class="quote-photo-preview-wrap hidden">
+              <img id="quotePhotoPreview" src="" alt="Vista previa de referencia" />
+              <button type="button" class="btn btn-danger-outline btn-sm" onclick="clearQuotePhoto()">Quitar foto</button>
+            </div>
+          </div>
+          <label class="checkbox-inline legal-terms-check" for="chkQuoteTerms">
+            <input type="checkbox" id="chkQuoteTerms" required />
+            <span>
+              Acepto el uso de mis datos y foto (opcional) solo para responder esta cotización según la
+              <a href="/privacidad.html" target="_blank" rel="noopener">Política de Privacidad</a>.
+            </span>
+          </label>
           <button type="submit" id="btnQuoteSubmit" class="btn btn-primary btn-block btn-animated">
             📲 Enviar Cotización y Avisar a la Especialista
           </button>

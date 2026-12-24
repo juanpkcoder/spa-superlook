@@ -83,7 +83,7 @@
           <div>
             <h2>🩵 Control de Agenda, Notion y Métricas</h2>
             <p class="card-subtitle">
-              Alertas WhatsApp activas al <strong>573102319617</strong> · Puerta privada <code>/panel-mama</code> ·
+              Alertas WhatsApp activas en <strong>tu WhatsApp Administrativo</strong> · Puerta privada <code>/panel-mama</code> ·
               <a href="https://wa.me/573124597896?text=MENU" target="_blank" rel="noopener" style="color:var(--pink-700); font-weight:700;">💬 Abrir Bot en WhatsApp</a>
             </p>
           </div>
@@ -139,6 +139,7 @@
           <button type="button" class="admin-subtab active" data-section="inicio" onclick="switchAdminSection('inicio')">🏠 Resumen</button>
           <button type="button" class="admin-subtab" data-section="calendario" onclick="switchAdminSection('calendario')">📅 Calendario</button>
           <button type="button" class="admin-subtab" data-section="turnos" onclick="switchAdminSection('turnos')">🌅 Turnos <span id="adminActiveTurnosBadge"></span></button>
+          <button type="button" class="admin-subtab" data-section="clientas" onclick="switchAdminSection('clientas')">👩‍🦰 Clientas</button>
           <button type="button" class="admin-subtab" data-section="gastos" onclick="switchAdminSection('gastos')">💸 Gastos <span id="adminExpensesCountBadge"></span></button>
           <button type="button" class="admin-subtab" data-section="efectivo" onclick="switchAdminSection('efectivo')">💵 Efectivo <span id="adminCashPendingBadge"></span></button>
           <button type="button" class="admin-subtab" data-section="cotizaciones" onclick="switchAdminSection('cotizaciones')">💅 Cotizaciones <span id="adminQuotesPendingBadge"></span></button>
@@ -163,6 +164,7 @@
               <strong id="adminCalMonthLabel" class="cal-month-title">Mes Actual</strong>
               <button type="button" class="btn btn-secondary btn-sm" onclick="changeAdminCalendarMonth(1)" aria-label="Mes siguiente">▶</button>
               <button type="button" class="btn btn-primary btn-sm" onclick="jumpAdminCalendarToday()">Hoy</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="exportMonthlyCsv('citas')" title="Descargar Excel/CSV del mes">📥 CSV Mes</button>
             </div>
           </div>
 
@@ -176,6 +178,23 @@
           <div id="adminCalDayDetail" class="cal-day-detail"></div>
         </div>
 
+        <!-- 0A2. CRM y Ficha Técnica de Clientas -->
+        <div id="adminSecClientas" class="card card-blue admin-panel-sec" style="margin-bottom: 1.35rem;">
+          <div class="card-header">
+            <div>
+              <h3>👩‍🦰 Directorio de Clientas & Fichas Técnicas (CRM)</h3>
+              <p class="card-subtitle">Historial de visitas, total invertido, fórmulas de tinte, alergias y notas de cada clienta</p>
+            </div>
+            <div class="admin-filters-bar">
+              <input type="search" id="adminClientasSearch" class="form-control select-sm" placeholder="Buscar por nombre o WhatsApp..." oninput="renderAdminClientas()" />
+              <button type="button" class="btn btn-secondary btn-sm" onclick="loadAdminClientas()">🔄 Actualizar</button>
+            </div>
+          </div>
+          <div id="adminClientasList" class="admin-list">
+            <div class="empty-state">Cargando historial de clientas...</div>
+          </div>
+        </div>
+
         <!-- 0B. Control de Gastos del Salón (Control de Caja) -->
         <div id="adminSecGastos" class="card card-blue admin-panel-sec" style="margin-bottom: 1.35rem;">
           <div class="card-header">
@@ -186,6 +205,7 @@
             <div class="admin-filters-bar">
               <input type="month" id="gasFilterMes" class="form-control select-sm" onchange="renderAdminExpenses()" title="Filtrar gastos por mes" />
               <button type="button" class="btn btn-secondary btn-sm" onclick="clearExpenseMonthFilter()">Ver Todos</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="exportMonthlyCsv('gastos')" title="Descargar Excel/CSV de gastos">📥 CSV Gastos</button>
             </div>
           </div>
 
@@ -562,11 +582,62 @@
               </div>
               <div class="form-group" style="margin-bottom:0; display:flex; align-items:flex-end;">
                 <button type="submit" id="btnSaveScheduleConfig" class="btn btn-primary btn-block">
-                  💾 Guardar Límite
+                  💾 Guardar Horario
                 </button>
               </div>
             </div>
+            <div class="schedule-extra-grid">
+              <div>
+                <div class="schedule-mini-label">Días cerrados (toca para cerrar un día fijo cada semana):</div>
+                <div id="schedClosedWeekdays" class="weekday-chips-row">
+                  <button type="button" class="weekday-chip" data-wd="1" onclick="toggleScheduleClosedWeekday(1)">Lun</button>
+                  <button type="button" class="weekday-chip" data-wd="2" onclick="toggleScheduleClosedWeekday(2)">Mar</button>
+                  <button type="button" class="weekday-chip" data-wd="3" onclick="toggleScheduleClosedWeekday(3)">Mié</button>
+                  <button type="button" class="weekday-chip" data-wd="4" onclick="toggleScheduleClosedWeekday(4)">Jue</button>
+                  <button type="button" class="weekday-chip" data-wd="5" onclick="toggleScheduleClosedWeekday(5)">Vie</button>
+                  <button type="button" class="weekday-chip" data-wd="6" onclick="toggleScheduleClosedWeekday(6)">Sáb</button>
+                  <button type="button" class="weekday-chip" data-wd="0" onclick="toggleScheduleClosedWeekday(0)">Dom</button>
+                </div>
+              </div>
+              <div>
+                <label class="checkbox-inline" style="margin-bottom:0.35rem;">
+                  <input type="checkbox" id="schedLunchEnabled" onchange="toggleScheduleLunchInputs()" />
+                  <span><strong>🍽️ Bloquear hora de almuerzo / descanso</strong></span>
+                </label>
+                <div id="schedLunchInputs" class="lunch-time-row hidden">
+                  <input type="time" id="schedLunchStart" class="form-control select-sm" value="12:30" aria-label="Inicio almuerzo" />
+                  <span>a</span>
+                  <input type="time" id="schedLunchEnd" class="form-control select-sm" value="13:30" aria-label="Fin almuerzo" />
+                </div>
+              </div>
+            </div>
           </form>
+
+          <!-- Bloqueos manuales (Festivos, Vacaciones, Tardes Libres) -->
+          <div class="blocks-manager-box">
+            <div class="schedule-limit-header" style="margin-bottom:0.5rem;">
+              <div>
+                <strong>🚫 Bloquear Día Festivo, Vacaciones o Tarde Libre</strong>
+                <div style="font-size:0.75rem; color:var(--neutral-500);">Impide reservas web y de WhatsApp en esas fechas u horas puntuales.</div>
+              </div>
+            </div>
+            <form id="adminBlockForm" class="block-create-grid" onsubmit="handleCreateAdminBlock(event)">
+              <input type="date" id="blkStartYmd" class="form-control select-sm" required title="Fecha inicial" />
+              <input type="date" id="blkEndYmd" class="form-control select-sm" title="Fecha final (opcional)" />
+              <input type="text" id="blkMotivo" class="form-control select-sm" placeholder="Motivo (ej: Festivo, Vacaciones, Cita médica)" required />
+              <label class="checkbox-inline" style="font-size:0.78rem; margin:0;">
+                <input type="checkbox" id="blkTodoElDia" checked onchange="toggleBlockHoursInputs()" />
+                <span>Todo el día</span>
+              </label>
+              <div id="blkHoursWrap" class="lunch-time-row hidden">
+                <input type="time" id="blkHoraInicio" class="form-control select-sm" value="13:00" />
+                <span>a</span>
+                <input type="time" id="blkHoraFin" class="form-control select-sm" value="18:00" />
+              </div>
+              <button type="submit" id="btnCreateBlock" class="btn btn-secondary btn-sm">➕ Bloquear</button>
+            </form>
+            <div id="adminBlocksList" class="blocks-list"></div>
+          </div>
 
           <div id="adminShiftsBoard" class="shifts-board"></div>
         </div>
@@ -701,6 +772,77 @@
                 required
               />
               <button type="submit" id="btnSendAdminGuide" class="btn btn-primary btn-sm">Enviar</button>
+            </form>
+          </div>
+        </div>
+        <!-- Modal para Reagendar Cita (Admin) -->
+        <div id="adminRescheduleModal" class="concierge-modal hidden" onclick="if(event.target.id==='adminRescheduleModal') closeAdminRescheduleModal()">
+          <div class="concierge-sheet" style="max-width:460px;" role="dialog" aria-modal="true" aria-labelledby="adminRescheduleTitle">
+            <div class="concierge-header">
+              <div>
+                <h3 id="adminRescheduleTitle" style="margin:0; font-size:1.08rem; color:var(--pink-700);">🗓️ Reagendar Cita</h3>
+                <div id="adminRescheduleSubtitle" style="font-size:0.78rem; color:var(--neutral-500);"></div>
+              </div>
+              <button type="button" class="concierge-close" onclick="closeAdminRescheduleModal()" aria-label="Cerrar">✕</button>
+            </div>
+            <form id="adminRescheduleForm" onsubmit="handleAdminRescheduleSubmit(event)" style="padding:1rem 1.2rem 1.2rem;">
+              <input type="hidden" id="reschCitaId" value="" />
+              <div class="form-row">
+                <div class="form-group">
+                  <label for="reschFecha">Nueva Fecha</label>
+                  <input type="date" id="reschFecha" class="form-control" required />
+                </div>
+                <div class="form-group">
+                  <label for="reschHora">Nueva Hora</label>
+                  <input type="time" id="reschHora" class="form-control" required />
+                </div>
+              </div>
+              <div class="form-group">
+                <label for="reschMotivo">Motivo (Opcional, se envía por WhatsApp)</label>
+                <input type="text" id="reschMotivo" class="form-control" placeholder="Ej: Cambio solicitado por clienta" />
+              </div>
+              <label class="checkbox-inline" style="margin-bottom:0.85rem;">
+                <input type="checkbox" id="reschAllowOverlap" />
+                <span>Permitir aunque se cruce con otra cita o bloqueo</span>
+              </label>
+              <button type="submit" id="btnSubmitReschedule" class="btn btn-primary btn-block">✅ Confirmar Cambio y Avisar</button>
+            </form>
+          </div>
+        </div>
+
+        <!-- Modal Ficha Técnica de Clienta (CRM) -->
+        <div id="adminClientaModal" class="concierge-modal hidden" onclick="if(event.target.id==='adminClientaModal') closeAdminClientaModal()">
+          <div class="concierge-sheet" style="max-width:520px;" role="dialog" aria-modal="true" aria-labelledby="adminClientaTitle">
+            <div class="concierge-header">
+              <div>
+                <h3 id="adminClientaTitle" style="margin:0; font-size:1.08rem; color:var(--pink-700);">👩‍🦰 Ficha Técnica de Clienta</h3>
+                <div id="adminClientaPhoneLbl" style="font-size:0.78rem; color:var(--neutral-500);"></div>
+              </div>
+              <button type="button" class="concierge-close" onclick="closeAdminClientaModal()" aria-label="Cerrar">✕</button>
+            </div>
+            <form id="adminClientaForm" onsubmit="handleSaveClientaFicha(event)" style="padding:1rem 1.2rem 1.2rem;">
+              <input type="hidden" id="cliTelefono" value="" />
+              <div class="form-group">
+                <label for="cliNombre">Nombre</label>
+                <input type="text" id="cliNombre" class="form-control" required />
+              </div>
+              <div class="form-group">
+                <label for="cliTonoFormula">Fórmula / Tono / Técnica favorita</label>
+                <input type="text" id="cliTonoFormula" class="form-control" placeholder="Ej: Raíz 6.1 + peróxido 20vol / Uñas almendradas #2" />
+              </div>
+              <div class="form-group">
+                <label for="cliAlergias">Alergias / Precauciones</label>
+                <input type="text" id="cliAlergias" class="form-control" placeholder="Ej: Piel sensible, evitar amoníaco fuerte..." />
+              </div>
+              <div class="form-group">
+                <label for="cliPreferencias">Preferencias</label>
+                <input type="text" id="cliPreferencias" class="form-control" placeholder="Ej: Prefiere citas en la mañana, café sin azúcar" />
+              </div>
+              <div class="form-group">
+                <label for="cliNotas">Notas Técnicas e Historial</label>
+                <textarea id="cliNotas" class="form-control" rows="3" placeholder="Detalles de tratamientos anteriores, porosidad, crecimiento..."></textarea>
+              </div>
+              <button type="submit" id="btnSaveClienta" class="btn btn-primary btn-block">💾 Guardar Ficha Técnica</button>
             </form>
           </div>
         </div>

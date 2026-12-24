@@ -60,6 +60,69 @@ CREATE TABLE chat_sesiones (
   updated_at TEXT NOT NULL
 );
 
+-- 4. Tablas relacionales V3 (cotizaciones, gastos, bloqueos, webhooks, CRM y metadatos de citas)
+CREATE TABLE IF NOT EXISTS cotizaciones (
+  code TEXT PRIMARY KEY,
+  payload_json TEXT NOT NULL,
+  estado TEXT NOT NULL,
+  cliente_telefono TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gastos_caja (
+  id TEXT PRIMARY KEY,
+  fecha_ymd TEXT NOT NULL,
+  categoria TEXT NOT NULL,
+  concepto TEXT NOT NULL,
+  monto_cop INTEGER NOT NULL,
+  metodo_pago TEXT NOT NULL,
+  nota TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_gastos_caja_fecha ON gastos_caja(fecha_ymd);
+
+CREATE TABLE IF NOT EXISTS bloqueos_agenda (
+  id TEXT PRIMARY KEY,
+  fecha_inicio_iso TEXT NOT NULL,
+  fecha_fin_iso TEXT NOT NULL,
+  motivo TEXT NOT NULL,
+  todo_el_dia INTEGER DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bloqueos_agenda_fechas ON bloqueos_agenda(fecha_inicio_iso, fecha_fin_iso);
+
+CREATE TABLE IF NOT EXISTS webhook_eventos (
+  event_id TEXT PRIMARY KEY,
+  canal TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fichas_clientas (
+  telefono TEXT PRIMARY KEY,
+  nombre TEXT NOT NULL,
+  notas_tecnicas TEXT NOT NULL DEFAULT '',
+  alergias TEXT NOT NULL DEFAULT '',
+  tono_formula TEXT NOT NULL DEFAULT '',
+  preferencias TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS citas_meta (
+  cita_id TEXT PRIMARY KEY,
+  modalidad_pago TEXT NOT NULL DEFAULT 'TOTAL',
+  monto_online_esperado INTEGER NOT NULL DEFAULT 0,
+  monto_pagado INTEGER NOT NULL DEFAULT 0,
+  saldo_pendiente INTEGER NOT NULL DEFAULT 0,
+  metodo_saldo TEXT,
+  combo_servicios_json TEXT,
+  terminos_aceptados_at TEXT,
+  reagendamientos INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
 -- ============================================================================
 -- CATÁLOGO OFICIAL REAL DE SERVICIOS - SPA SUPERLOOK (EXTRAÍDO DE AUDIOS MAMÁ)
 -- ============================================================================

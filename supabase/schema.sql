@@ -58,12 +58,81 @@ CREATE TABLE public.chat_sesiones (
   updated_at TEXT NOT NULL
 );
 
+-- 4. Tablas relacionales V3 (cotizaciones, gastos, bloqueos, deduplicación webhooks, CRM y metadatos de citas)
+CREATE TABLE IF NOT EXISTS public.cotizaciones (
+  code TEXT PRIMARY KEY,
+  payload_json TEXT NOT NULL,
+  estado TEXT NOT NULL,
+  cliente_telefono TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS public.gastos_caja (
+  id TEXT PRIMARY KEY,
+  fecha_ymd TEXT NOT NULL,
+  categoria TEXT NOT NULL,
+  concepto TEXT NOT NULL,
+  monto_cop INTEGER NOT NULL,
+  metodo_pago TEXT NOT NULL,
+  nota TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_gastos_caja_fecha ON public.gastos_caja(fecha_ymd);
+
+CREATE TABLE IF NOT EXISTS public.bloqueos_agenda (
+  id TEXT PRIMARY KEY,
+  fecha_inicio_iso TEXT NOT NULL,
+  fecha_fin_iso TEXT NOT NULL,
+  motivo TEXT NOT NULL,
+  todo_el_dia INTEGER DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bloqueos_agenda_fechas ON public.bloqueos_agenda(fecha_inicio_iso, fecha_fin_iso);
+
+CREATE TABLE IF NOT EXISTS public.webhook_eventos (
+  event_id TEXT PRIMARY KEY,
+  canal TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS public.fichas_clientas (
+  telefono TEXT PRIMARY KEY,
+  nombre TEXT NOT NULL,
+  notas_tecnicas TEXT NOT NULL DEFAULT '',
+  alergias TEXT NOT NULL DEFAULT '',
+  tono_formula TEXT NOT NULL DEFAULT '',
+  preferencias TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS public.citas_meta (
+  cita_id TEXT PRIMARY KEY,
+  modalidad_pago TEXT NOT NULL DEFAULT 'TOTAL',
+  monto_online_esperado INTEGER NOT NULL DEFAULT 0,
+  monto_pagado INTEGER NOT NULL DEFAULT 0,
+  saldo_pendiente INTEGER NOT NULL DEFAULT 0,
+  metodo_saldo TEXT,
+  combo_servicios_json TEXT,
+  terminos_aceptados_at TEXT,
+  reagendamientos INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
 -- Activar Row Level Security (RLS) para que solo el backend (service_role) acceda
 ALTER TABLE public.servicios ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.citas ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.chat_sesiones ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.cotizaciones ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.gastos_caja ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bloqueos_agenda ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.webhook_eventos ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.fichas_clientas ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.citas_meta ENABLE ROW LEVEL SECURITY;
 
--- 4. Función RPC segura (solo accesible por service_role) para el adaptador D1 en Vercel
+-- 5. Función RPC segura de UNA SOLA PASADA (solo accesible por service_role) para el adaptador D1 en Vercel
 CREATE OR REPLACE FUNCTION public.d1_exec(
   sql_query text,
   sql_params jsonb DEFAULT '[]'::jsonb
@@ -74,9 +143,16 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  final_sql text := sql_query;
+  final_sql text := '';
   param_count int := COALESCE(jsonb_array_length(sql_params), 0);
-  i int;
+  len int := char_length(COALESCE(sql_query, ''));
+  pos int := 1;
+  pos_cursor int := 0;
+  ch text;
+  nxt text;
+  j int;
+  num_str text;
+  idx int;
   elem jsonb;
   elem_type text;
   replacement text;
@@ -85,21 +161,98 @@ DECLARE
   affected int := 0;
   inserted_id int := 0;
 BEGIN
-  -- Reemplazar ?N de mayor a menor para no colisionar ?10 con ?1
-  FOR i IN REVERSE param_count..1 LOOP
-    elem := sql_params -> (i - 1);
-    elem_type := jsonb_typeof(elem);
-    IF elem_type = 'null' THEN
-      replacement := 'NULL';
-    ELSIF elem_type = 'number' THEN
-      replacement := elem #>> '{}';
-    ELSIF elem_type = 'boolean' THEN
-      replacement := CASE WHEN (elem::boolean) THEN '1' ELSE '0' END;
-    ELSE
-      replacement := quote_literal(elem #>> '{}');
-    END IF;
-    final_sql := replace(final_sql, '?' || i::text, replacement);
-  END LOOP;
+  IF param_count = 0 THEN
+    final_sql := sql_query;
+  ELSE
+    WHILE pos <= len LOOP
+      ch := substr(sql_query, pos, 1);
+      nxt := CASE WHEN pos < len THEN substr(sql_query, pos + 1, 1) ELSE '' END;
+
+      IF ch = '-' AND nxt = '-' THEN
+        j := pos + 2;
+        WHILE j <= len AND substr(sql_query, j, 1) <> E'\n' LOOP
+          j := j + 1;
+        END LOOP;
+        IF j <= len THEN j := j + 1; END IF;
+        final_sql := final_sql || substr(sql_query, pos, j - pos);
+        pos := j;
+      ELSIF ch = '/' AND nxt = '*' THEN
+        j := pos + 2;
+        WHILE j < len AND NOT (substr(sql_query, j, 1) = '*' AND substr(sql_query, j + 1, 1) = '/') LOOP
+          j := j + 1;
+        END LOOP;
+        j := LEAST(len + 1, j + 2);
+        final_sql := final_sql || substr(sql_query, pos, j - pos);
+        pos := j;
+      ELSIF ch = '''' THEN
+        j := pos + 1;
+        WHILE j <= len LOOP
+          IF substr(sql_query, j, 1) = '''' THEN
+            IF j < len AND substr(sql_query, j + 1, 1) = '''' THEN
+              j := j + 2;
+            ELSE
+              j := j + 1;
+              EXIT;
+            END IF;
+          ELSE
+            j := j + 1;
+          END IF;
+        END LOOP;
+        final_sql := final_sql || substr(sql_query, pos, j - pos);
+        pos := j;
+      ELSIF ch = '"' THEN
+        j := pos + 1;
+        WHILE j <= len LOOP
+          IF substr(sql_query, j, 1) = '"' THEN
+            IF j < len AND substr(sql_query, j + 1, 1) = '"' THEN
+              j := j + 2;
+            ELSE
+              j := j + 1;
+              EXIT;
+            END IF;
+          ELSE
+            j := j + 1;
+          END IF;
+        END LOOP;
+        final_sql := final_sql || substr(sql_query, pos, j - pos);
+        pos := j;
+      ELSIF ch = '?' THEN
+        j := pos + 1;
+        WHILE j <= len AND substr(sql_query, j, 1) ~ '[0-9]' LOOP
+          j := j + 1;
+        END LOOP;
+        IF j > pos + 1 THEN
+          num_str := substr(sql_query, pos + 1, j - pos - 1);
+          idx := num_str::int - 1;
+          pos := j;
+        ELSE
+          idx := pos_cursor;
+          pos_cursor := pos_cursor + 1;
+          pos := pos + 1;
+        END IF;
+
+        IF idx >= 0 AND idx < param_count THEN
+          elem := sql_params -> idx;
+          elem_type := jsonb_typeof(elem);
+          IF elem_type = 'null' THEN
+            replacement := 'NULL';
+          ELSIF elem_type = 'number' THEN
+            replacement := elem #>> '{}';
+          ELSIF elem_type = 'boolean' THEN
+            replacement := CASE WHEN (elem::boolean) THEN '1' ELSE '0' END;
+          ELSE
+            replacement := quote_literal(replace(elem #>> '{}', chr(0), ''));
+          END IF;
+        ELSE
+          replacement := 'NULL';
+        END IF;
+        final_sql := final_sql || replacement;
+      ELSE
+        final_sql := final_sql || ch;
+        pos := pos + 1;
+      END IF;
+    END LOOP;
+  END IF;
 
   trimmed_upper := upper(btrim(final_sql));
 

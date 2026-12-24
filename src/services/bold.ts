@@ -72,6 +72,7 @@ export async function createBoldPaymentLink(
           },
           description: cleanDesc,
           callback_url: params.redirectUrl,
+          expiration_date: (Date.now() + 25 * 60 * 1000) * 1_000_000,
         }),
       });
 
@@ -130,36 +131,32 @@ function utf8ToBase64(str: string): string {
 
 /**
  * Verifica la firma `x-bold-signature` de un webhook de Bold:
- * HMAC-SHA256(key = BOLD_SECRET_KEY o BOLD_IDENTITY_KEY, message = base64(rawBody)) en hexadecimal.
+ * HMAC-SHA256(key = BOLD_SECRET_KEY, message = base64(rawBody)) en hexadecimal.
+ * NUNCA acepta BOLD_IDENTITY_KEY (llave pública de comercio) para evitar falsificación.
  */
 export async function verifyBoldWebhookSignature(
   rawBody: string,
   signatureHeader: string | null | undefined,
   boldSecretKey: string | undefined,
-  boldIdentityKey?: string | undefined
+  _boldIdentityKey?: string | undefined
 ): Promise<boolean> {
   if (!signatureHeader) {
     return false;
   }
-  const cleanSignature = signatureHeader.trim().toLowerCase();
-  const base64Body = utf8ToBase64(rawBody);
-  const candidateSecrets = [boldSecretKey, boldIdentityKey]
-    .map((s) => (s || '').trim())
-    .filter((s) => s.length > 0);
-
-  if (candidateSecrets.length === 0) {
+  const secret = (boldSecretKey || '').trim();
+  if (!secret) {
     return false;
   }
+  const cleanSignature = signatureHeader.trim().toLowerCase();
+  const base64Body = utf8ToBase64(rawBody);
 
-  for (const secret of candidateSecrets) {
-    const expectedBase64Hex = (await hmacSha256Hex(secret, base64Body)).toLowerCase();
-    if (timingSafeEqualStr(expectedBase64Hex, cleanSignature)) {
-      return true;
-    }
-    const directHex = (await hmacSha256Hex(secret, rawBody)).toLowerCase();
-    if (timingSafeEqualStr(directHex, cleanSignature)) {
-      return true;
-    }
+  const expectedBase64Hex = (await hmacSha256Hex(secret, base64Body)).toLowerCase();
+  if (timingSafeEqualStr(expectedBase64Hex, cleanSignature)) {
+    return true;
+  }
+  const directHex = (await hmacSha256Hex(secret, rawBody)).toLowerCase();
+  if (timingSafeEqualStr(directHex, cleanSignature)) {
+    return true;
   }
 
   return false;

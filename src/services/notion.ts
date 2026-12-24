@@ -7,12 +7,20 @@ import {
   formatCOP,
   isCompletedCita,
   isPendingCashApprovalCita,
+  isPrepaidCita,
   NOMBRE_OFICIAL_NEGOCIO,
   ServicioRow,
   TEXTO_LEGAL_RETENCION_20,
 } from '../types';
-import { buildClientCitaUrl, hmacSha256Hex, timingSafeEqualStr } from './security';
-import { normalizeWhatsAppPhone, sendWhatsAppText } from './whatsapp';
+import {
+  buildClientCitaUrl,
+  decryptSecretAtRest,
+  encryptSecretAtRest,
+  getDashboardSigningSecret,
+  hmacSha256Hex,
+  timingSafeEqualStr,
+} from './security';
+import { normalizeWhatsAppPhone, notifyAdminPhonesText, sendWhatsAppText } from './whatsapp';
 import { formatBogotaDateTimeReadable, getTodayBogotaYmd } from './availability';
 
 export const NOTION_SYNC_STORAGE_KEY = '__NOTION_SYNC__';
@@ -36,12 +44,26 @@ export interface ResolvedNotionConfig {
 interface NotionSyncState {
   citaToPage: Record<string, string>;
   pageToCita: Record<string, string>;
+  citaHashes?: Record<string, string>;
   titlePropName?: string;
   datePropName?: string;
   propTypes?: Record<string, string>;
   lastPullAt?: number;
   lastError?: string;
   lastErrorAt?: number;
+}
+
+function computeCitaSyncHash(cita: CitaConServicioRow): string {
+  return [
+    cita.estado,
+    cita.fecha_hora_inicio,
+    cita.fecha_hora_fin,
+    cita.monto_total,
+    cita.metodo_pago || '',
+    cita.wompi_transaction_id || '',
+    cita.servicio_nombre || cita.servicio_id,
+    cita.cliente_nombre || '',
+  ].join('|');
 }
 
 export interface NotionSyncSummary {
@@ -88,7 +110,7 @@ export function isNotionConfigured(env: Env): boolean {
 }
 
 /**
- * Lee las credenciales activas de Notion (prioriza las conectadas desde Panel Mamá en Supabase
+ * Lee las credenciales activas de Notion (descifra AES-GCM si está cifrado en Supabase
  * y usa variables de entorno de Vercel/Wrangler como respaldo).
  */
 export async function resolveNotionConfig(env: Env): Promise<ResolvedNotionConfig> {
@@ -102,7 +124,11 @@ export async function resolveNotionConfig(env: Env): Promise<ResolvedNotionConfi
 
       if (row?.historial_json) {
         const parsed = JSON.parse(row.historial_json) as Partial<StoredNotionConfig>;
-        const token = (parsed.token || '').trim();
+        const rawToken = (parsed.token || '').trim();
+        const masterSecret = getDashboardSigningSecret(env);
+        const token = rawToken.startsWith('enc:v1:')
+          ? await decryptSecretAtRest(rawToken, masterSecret)
+          : rawToken;
         const dbId = extractNotionDatabaseId(parsed.databaseId || '');
         if (token && dbId) {
           return {
@@ -130,10 +156,15 @@ export async function resolveNotionConfig(env: Env): Promise<ResolvedNotionConfi
 export async function saveNotionConfigInDb(
   db: D1Database,
   token: string,
-  databaseId: string
+  databaseId: string,
+  encryptionSecret = ''
 ): Promise<void> {
+  const cleanToken = token.trim();
+  const storedToken = encryptionSecret
+    ? await encryptSecretAtRest(cleanToken, encryptionSecret)
+    : cleanToken;
   const payload: StoredNotionConfig = {
-    token: token.trim(),
+    token: storedToken,
     databaseId: extractNotionDatabaseId(databaseId),
     connectedAt: new Date().toISOString(),
   };
@@ -277,6 +308,7 @@ async function readNotionSyncState(db: D1Database): Promise<NotionSyncState> {
     return {
       citaToPage: parsed.citaToPage && typeof parsed.citaToPage === 'object' ? parsed.citaToPage : {},
       pageToCita: parsed.pageToCita && typeof parsed.pageToCita === 'object' ? parsed.pageToCita : {},
+      citaHashes: parsed.citaHashes && typeof parsed.citaHashes === 'object' ? parsed.citaHashes : {},
       titlePropName: typeof parsed.titlePropName === 'string' ? parsed.titlePropName : undefined,
       datePropName: typeof parsed.datePropName === 'string' ? parsed.datePropName : undefined,
       propTypes:
@@ -286,7 +318,7 @@ async function readNotionSyncState(db: D1Database): Promise<NotionSyncState> {
       lastErrorAt: typeof parsed.lastErrorAt === 'number' ? parsed.lastErrorAt : undefined,
     };
   } catch {
-    return { citaToPage: {}, pageToCita: {}, lastPullAt: 0 };
+    return { citaToPage: {}, pageToCita: {}, citaHashes: {}, lastPullAt: 0 };
   }
 }
 
@@ -295,8 +327,14 @@ async function saveNotionSyncState(db: D1Database, state: NotionSyncState): Prom
   const entries = Object.entries(state.citaToPage);
   if (entries.length > 500) {
     const trimmed = entries.slice(entries.length - 500);
+    const keepIds = new Set(trimmed.map(([cId]) => cId));
     state.citaToPage = Object.fromEntries(trimmed);
     state.pageToCita = Object.fromEntries(trimmed.map(([cId, pId]) => [pId, cId]));
+    if (state.citaHashes) {
+      state.citaHashes = Object.fromEntries(
+        Object.entries(state.citaHashes).filter(([cId]) => keepIds.has(cId))
+      );
+    }
   }
 
   const nowIso = new Date().toISOString();
@@ -737,6 +775,13 @@ export async function syncCitaToNotion(
     }
 
     let pageId = syncState.citaToPage[cita.id];
+    const currentHash = computeCitaSyncHash(cita);
+    if (!syncState.citaHashes) syncState.citaHashes = {};
+
+    // Omitir PATCH redundante si la cita ya existe en Notion y su estado/fecha/monto no cambió
+    if (pageId && !options.isNew && syncState.citaHashes[cita.id] === currentHash) {
+      return { ok: true, pageId, skipped: true };
+    }
 
     // Solo buscar en Notion por "ID Sistema" si NO es una cita recién creada y la columna existe
     if (!pageId && !options.isNew && schema.propTypes['ID Sistema'] === 'rich_text') {
@@ -770,6 +815,7 @@ export async function syncCitaToNotion(
       if (updateRes.ok) {
         syncState.citaToPage[cita.id] = pageId;
         syncState.pageToCita[pageId] = cita.id;
+        syncState.citaHashes[cita.id] = currentHash;
         delete syncState.lastError;
         delete syncState.lastErrorAt;
         await saveNotionSyncState(env.DB, syncState);
@@ -794,6 +840,8 @@ export async function syncCitaToNotion(
             syncState = await readNotionSyncState(env.DB);
             syncState.citaToPage[cita.id] = pageId;
             syncState.pageToCita[pageId] = cita.id;
+            if (!syncState.citaHashes) syncState.citaHashes = {};
+            syncState.citaHashes[cita.id] = currentHash;
             delete syncState.lastError;
             delete syncState.lastErrorAt;
             await saveNotionSyncState(env.DB, syncState);
@@ -859,6 +907,8 @@ export async function syncCitaToNotion(
     syncState = await readNotionSyncState(env.DB);
     syncState.citaToPage[cita.id] = createdPageId;
     syncState.pageToCita[createdPageId] = cita.id;
+    if (!syncState.citaHashes) syncState.citaHashes = {};
+    syncState.citaHashes[cita.id] = currentHash;
     syncState.titlePropName = schema.titlePropName;
     syncState.datePropName = schema.datePropName;
     syncState.propTypes = schema.propTypes;
@@ -1145,19 +1195,23 @@ async function executeSyncNotionBidirectional(
     propTypes = schemaRes.propTypes || {};
   }
 
-  const yesterdayYmd = getTodayBogotaYmd(Date.now() - 24 * 60 * 60 * 1000);
+    const yesterdayYmd = getTodayBogotaYmd(Date.now() - 24 * 60 * 60 * 1000);
   const runNotionQuery = (colName: string) =>
-    notionFetch<{ results?: NotionPageObject[] }>(cfg.token, `/databases/${dbId}/query`, {
-      method: 'POST',
-      body: {
-        filter: {
-          property: colName,
-          date: { on_or_after: yesterdayYmd },
+    notionFetch<{ results?: NotionPageObject[]; has_more?: boolean }>(
+      cfg.token,
+      `/databases/${dbId}/query`,
+      {
+        method: 'POST',
+        body: {
+          filter: {
+            property: colName,
+            date: { on_or_after: yesterdayYmd },
+          },
+          sorts: [{ property: colName, direction: 'ascending' }],
+          page_size: 100,
         },
-        sorts: [{ property: colName, direction: 'ascending' }],
-        page_size: 100,
-      },
-    });
+      }
+    );
 
   let queryRes = await runNotionQuery(datePropName);
 
@@ -1186,6 +1240,7 @@ async function executeSyncNotionBidirectional(
   }
 
   const pages = queryRes.data?.results || [];
+  const returnedPageIds = new Set(pages.map((p) => p.id));
   const { results: servicios } = await env.DB.prepare(
     'SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop, activo FROM servicios ORDER BY activo DESC, id ASC'
   ).all<ServicioRow>();
@@ -1245,6 +1300,7 @@ async function executeSyncNotionBidirectional(
         if (isCompletedCita(existingCita)) {
           delete syncState.citaToPage[existingCita.id];
           delete syncState.pageToCita[page.id];
+          if (syncState.citaHashes) delete syncState.citaHashes[existingCita.id];
           continue;
         }
 
@@ -1298,6 +1354,7 @@ async function executeSyncNotionBidirectional(
           await env.DB.prepare('DELETE FROM citas WHERE id = ?1').bind(existingCita.id).run();
           delete syncState.citaToPage[existingCita.id];
           delete syncState.pageToCita[page.id];
+          if (syncState.citaHashes) delete syncState.citaHashes[existingCita.id];
           if (!page.archived && !page.in_trash) {
             await notionFetch(cfg.token, `/pages/${page.id}`, {
               method: 'PATCH',
@@ -1330,9 +1387,25 @@ async function executeSyncNotionBidirectional(
           existingCita.estado !== 'REEMBOLSO_MANUAL_PENDIENTE';
 
         if (shouldCancel) {
-          await env.DB.prepare('DELETE FROM citas WHERE id = ?1').bind(existingCita.id).run();
+          if (isPrepaidCita(existingCita)) {
+            await env.DB.prepare(
+              `UPDATE citas SET estado = 'REEMBOLSO_MANUAL_PENDIENTE' WHERE id = ?1`
+            )
+              .bind(existingCita.id)
+              .run();
+            await notifyAdminPhonesText(
+              env,
+              `⚠️ *[${NOMBRE_OFICIAL_NEGOCIO} - Cancelada en Notion (Requiere Reembolso 80%)]*\n` +
+                `• Clienta: ${existingCita.cliente_nombre}\n` +
+                `• Servicio: ${existingCita.servicio_nombre || 'Servicio'}\n` +
+                `• Reembolso 80% estimado: ${formatCOP(existingCita.monto_reembolso_80)}`
+            ).catch(() => {});
+          } else {
+            await env.DB.prepare('DELETE FROM citas WHERE id = ?1').bind(existingCita.id).run();
+          }
           delete syncState.citaToPage[existingCita.id];
           delete syncState.pageToCita[page.id];
+          if (syncState.citaHashes) delete syncState.citaHashes[existingCita.id];
           if (!page.archived && !page.in_trash) {
             await notionFetch(cfg.token, `/pages/${page.id}`, {
               method: 'PATCH',
@@ -1369,6 +1442,7 @@ async function executeSyncNotionBidirectional(
             )
             .run();
 
+          if (syncState.citaHashes) delete syncState.citaHashes[existingCita.id];
           pulledUpdated++;
         }
         continue;
@@ -1460,6 +1534,45 @@ async function executeSyncNotionBidirectional(
     }).catch(() => {});
   }
 
+  // Detectar páginas enviadas a la papelera en Notion Calendar (query nunca las retorna)
+  if (!queryRes.data?.has_more) {
+    const yesterdayStartIso = new Date(`${yesterdayYmd}T00:00:00-05:00`).toISOString();
+    const { results: activeWindowCitas } = await env.DB.prepare(
+      `SELECT c.*, s.nombre AS servicio_nombre
+       FROM citas c
+       LEFT JOIN servicios s ON s.id = c.servicio_id
+       WHERE c.fecha_hora_inicio >= ?1
+         AND c.estado IN ('CONFIRMADA', 'PENDIENTE_APROBACION', 'PENDIENTE_PAGO')
+       LIMIT 100`
+    )
+      .bind(yesterdayStartIso)
+      .all<CitaConServicioRow>();
+
+    const missingCandidates = (activeWindowCitas || [])
+      .filter((c) => !isCompletedCita(c) && syncState.citaToPage[c.id] && !returnedPageIds.has(syncState.citaToPage[c.id]))
+      .slice(0, 8);
+
+    for (const candidate of missingCandidates) {
+      const pId = syncState.citaToPage[candidate.id];
+      const pageRes = await notionFetch<NotionPageObject>(cfg.token, `/pages/${pId}`);
+      if (pageRes.status === 404 || pageRes.data?.archived || pageRes.data?.in_trash) {
+        if (isPrepaidCita(candidate)) {
+          await env.DB.prepare(
+            `UPDATE citas SET estado = 'REEMBOLSO_MANUAL_PENDIENTE' WHERE id = ?1`
+          )
+            .bind(candidate.id)
+            .run();
+        } else {
+          await env.DB.prepare('DELETE FROM citas WHERE id = ?1').bind(candidate.id).run();
+        }
+        delete syncState.citaToPage[candidate.id];
+        delete syncState.pageToCita[pId];
+        if (syncState.citaHashes) delete syncState.citaHashes[candidate.id];
+        pulledUpdated++;
+      }
+    }
+  }
+
   syncState.lastPullAt = Date.now();
   syncState.titlePropName = titlePropName;
   syncState.datePropName = datePropName;
@@ -1484,23 +1597,36 @@ async function executeSyncNotionBidirectional(
       .bind(weekAgoIso)
       .all<CitaConServicioRow>();
 
-    for (const cita of dbCitas || []) {
-      // No volver a subir citas ya completadas (fueron limpiadas de Notion)
-      if (isCompletedCita(cita)) continue;
+    const toPush = (dbCitas || []).filter((cita) => {
+      if (isCompletedCita(cita)) return false;
+      const pageId = syncState.citaToPage[cita.id];
+      const currentHash = computeCitaSyncHash(cita);
+      return !(pageId && syncState.citaHashes?.[cita.id] === currentHash);
+    });
 
-      const originLabel =
-        cita.wompi_transaction_id === 'NOTION-MANUAL'
-          ? 'Manual Notion'
-          : String(cita.wompi_transaction_id || '').startsWith('MANUAL-')
-            ? 'Panel Mamá'
-            : String(cita.wompi_reference || '').startsWith('SLK-')
-              ? 'WhatsApp Bot'
-              : 'Web';
-      const pushRes = await syncCitaToNotion(env, cita, originLabel);
-      if (pushRes.ok && !pushRes.skipped) {
-        pushed++;
-      } else if (!pushRes.ok && pushRes.error) {
-        lastPushError = pushRes.error;
+    // Empujar en lotes de 3 en paralelo para respetar el límite de Notion (3 req/s) y evitar timeouts
+    const BATCH_SIZE = 3;
+    for (let i = 0; i < toPush.length; i += BATCH_SIZE) {
+      const batch = toPush.slice(i, i + BATCH_SIZE);
+      const batchRes = await Promise.all(
+        batch.map(async (cita) => {
+          const originLabel =
+            cita.wompi_transaction_id === 'NOTION-MANUAL'
+              ? 'Manual Notion'
+              : String(cita.wompi_transaction_id || '').startsWith('MANUAL-')
+                ? 'Panel Mamá'
+                : String(cita.wompi_reference || '').startsWith('SLK-')
+                  ? 'WhatsApp Bot'
+                  : 'Web';
+          return syncCitaToNotion(env, cita, originLabel);
+        })
+      );
+      for (const pushRes of batchRes) {
+        if (pushRes.ok && !pushRes.skipped) {
+          pushed++;
+        } else if (!pushRes.ok && pushRes.error) {
+          lastPushError = pushRes.error;
+        }
       }
     }
   }

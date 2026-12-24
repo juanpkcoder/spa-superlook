@@ -7,6 +7,8 @@ export interface WompiWebhookPayload {
       id: string;
       status: 'APPROVED' | 'DECLINED' | 'VOIDED' | 'ERROR' | 'PENDING';
       reference: string;
+      payment_link_id?: string;
+      sku?: string;
       amount_in_cents: number;
       currency: string;
       payment_method_type?: string;
@@ -65,6 +67,20 @@ export async function generateWompiIntegritySignature(
 }
 
 /**
+ * Determina la URL base correcta de Wompi (autodetecta producción si la llave es pub_prod_/prv_prod_).
+ */
+export function resolveWompiBaseUrl(env: Pick<Env, 'WOMPI_BASE_URL' | 'WOMPI_PUBLIC_KEY' | 'WOMPI_PRIVATE_KEY'>): string {
+  const configured = (env.WOMPI_BASE_URL || '').trim();
+  const isProdKey =
+    String(env.WOMPI_PUBLIC_KEY || '').trim().startsWith('pub_prod_') ||
+    String(env.WOMPI_PRIVATE_KEY || '').trim().startsWith('prv_prod_');
+  if (isProdKey && (!configured || configured.includes('sandbox.wompi.co'))) {
+    return 'https://production.wompi.co/v1';
+  }
+  return configured || 'https://sandbox.wompi.co/v1';
+}
+
+/**
  * Crea un link de pago para Wompi.
  * Si WOMPI_PRIVATE_KEY está configurada y se desea crear vía API (/payment_links), intenta crearlo;
  * además construye la URL firmada de Web Checkout con la referencia única garantizada.
@@ -77,6 +93,7 @@ export async function createWompiPaymentLink(
   const currency = 'COP';
   const integritySecret = env.WOMPI_INTEGRITY_SECRET || 'test_integrity_secret';
   const publicKey = env.WOMPI_PUBLIC_KEY || 'pub_test_placeholder';
+  const baseUrl = resolveWompiBaseUrl(env);
 
   const integritySignature = await generateWompiIntegritySignature(
     params.reference,
@@ -86,9 +103,9 @@ export async function createWompiPaymentLink(
   );
 
   // Intentar crear Payment Link vía API REST de Wompi si hay llave privada configurada
-  if (env.WOMPI_PRIVATE_KEY && env.WOMPI_BASE_URL) {
+  if (env.WOMPI_PRIVATE_KEY && baseUrl) {
     try {
-      const response = await fetch(`${env.WOMPI_BASE_URL.replace(/\/$/, '')}/payment_links`, {
+      const response = await fetch(`${baseUrl.replace(/\/$/, '')}/payment_links`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -103,6 +120,7 @@ export async function createWompiPaymentLink(
           amount_in_cents: amountInCents,
           redirect_url: params.redirectUrl,
           sku: params.reference,
+          expires_at: new Date(Date.now() + 25 * 60 * 1000).toISOString(),
         }),
       });
 
@@ -111,7 +129,7 @@ export async function createWompiPaymentLink(
         if (json?.data?.id) {
           return {
             paymentUrl: `https://checkout.wompi.co/l/${json.data.id}`,
-            reference: params.reference,
+            reference: json.data.id,
             amountInCents,
             integritySignature,
           };

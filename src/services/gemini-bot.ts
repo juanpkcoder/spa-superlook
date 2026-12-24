@@ -653,10 +653,8 @@ async function buildSystemInstruction(
   const webUrl = env.DASHBOARD_URL || 'https://spa-superlook.vercel.app';
   const calendarBlock = buildColombiaCalendarContext();
 
-  // Inyectar el catálogo ACTIVO directamente en el prompt para evitar llamadas redundantes y errores de ID
-  const { results: servicios } = await env.DB.prepare(
-    'SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop FROM servicios WHERE activo = 1 ORDER BY categoria ASC, id ASC'
-  ).all<ServicioRow>();
+  // Inyectar el catálogo ACTIVO (con caché 45s) directamente en el prompt para evitar lecturas repetidas
+  const servicios = await getActiveServicesCached(env.DB);
 
   const catalogLines = (servicios || [])
     .map(
@@ -854,23 +852,47 @@ function getToolsDeclaration() {
 }
 
 const GEMINI_MODEL_FALLBACK_CHAIN = [
+  'gemini-2.5-flash-lite',
   'gemini-flash-lite-latest',
-  'gemini-3.5-flash-lite',
-  'gemini-3.8-flash',
+  'gemini-2.5-flash',
 ];
 
-async function callGeminiWithFallback(
+let activeServicesCache: { data: ServicioRow[]; expiresAt: number } | null = null;
+
+export function invalidateActiveServicesCache(): void {
+  activeServicesCache = null;
+}
+
+export async function getActiveServicesCached(db: D1Database): Promise<ServicioRow[]> {
+  if (activeServicesCache && Date.now() < activeServicesCache.expiresAt) {
+    return activeServicesCache.data;
+  }
+  const { results } = await db
+    .prepare(
+      'SELECT id, categoria, nombre, descripcion, duracion_minutos, precio_cop, activo FROM servicios WHERE activo = 1 ORDER BY categoria ASC, id ASC'
+    )
+    .all<ServicioRow>();
+  const data = results || [];
+  activeServicesCache = { data, expiresAt: Date.now() + 45_000 };
+  return data;
+}
+
+export async function callGeminiWithFallback(
   apiKey: string,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  timeoutMs = 8000
 ): Promise<GeminiResponse | null> {
   for (const model of GEMINI_MODEL_FALLBACK_CHAIN) {
     try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
 
       if (res.ok) {
@@ -884,6 +906,50 @@ async function callGeminiWithFallback(
     }
   }
   return null;
+}
+
+/**
+ * Analiza una foto opcional adjuntada desde el cotizador web usando Gemini Vision
+ * para generar un comentario descriptivo breve para Mamá.
+ */
+export async function analyzeWebQuotePhoto(
+  env: Env,
+  params: { imageBase64: string; mimeType?: string; categoria: string; descripcion: string }
+): Promise<string | undefined> {
+  if (!env.GEMINI_API_KEY || !params.imageBase64) return undefined;
+  const cleanB64 = params.imageBase64.replace(/^data:[^;]+;base64,/, '').trim();
+  if (!cleanB64) return undefined;
+  try {
+    const json = await callGeminiWithFallback(
+      env.GEMINI_API_KEY,
+      {
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `Eres una asesora experta de estética de belleza en Colombia (Spa Superlook). Analiza brevemente en 1 o 2 frases esta foto de referencia enviada para la categoría "${params.categoria}" (comentario clienta: "${params.descripcion.slice(0, 240)}"). Describe técnica, largo, nivel de detalle o complejidad para ayudar a la especialista a fijar precio exacto.`,
+              },
+              {
+                inlineData: {
+                  mimeType: params.mimeType || 'image/jpeg',
+                  data: cleanB64,
+                },
+              },
+            ],
+          },
+        ],
+      },
+      9000
+    );
+    const txt = (json?.candidates?.[0]?.content?.parts || [])
+      .map((p) => p.text || '')
+      .join(' ')
+      .trim();
+    return txt ? txt.slice(0, 320) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 async function runGeminiConversation(
@@ -920,8 +986,9 @@ async function runGeminiConversation(
       };
     });
 
-    // Soportar hasta 5 rondas de Function Calling y múltiples llamadas paralelas por turno
-    for (let step = 0; step < 5; step++) {
+    // Soportar hasta 5 rondas en WhatsApp y 3 en chat web para controlar consumo de tokens
+    const maxSteps = origin === 'Página Web' ? 3 : 5;
+    for (let step = 0; step < maxSteps; step++) {
       const json = await callGeminiWithFallback(env.GEMINI_API_KEY, {
         systemInstruction: { parts: [{ text: systemInstruction }] },
         contents,
@@ -1428,7 +1495,9 @@ MAPA COMPLETO DE TODAS LAS FUNCIONES DEL PANEL DE MAMÁ (/panel-mama):
 11. **📸 Escáner IA**: Sube foto del cuaderno físico para pasar citas a la web y Notion.
 12. **🗓️ Notion**: Conecta y sincroniza tu Notion Calendar (recuerda dar permiso en Notion: *••• → Connections → Spa Superlook*).
 13. **✨ Servicios**: Edita precios, duraciones o agrega servicios nuevos.
-14. **WhatsApp Personal de Mamá (+57 310 231 9617)**: Al escribirle al bot (+57 312 459 7896) siempre responde como tu Asistente Privado (\`MENU\`, \`HOY\`, \`MAÑANA\`, \`CAJA\`, \`ACEPTAR EFE-101\`, \`PRECIO COT-101 85000\`).
+14. **👩‍🦰 Clientas (CRM / Ficha Técnica)**: Consulta cuántas veces ha venido cada clienta, cuánto ha invertido, su último servicio y guarda sus notas técnicas (fórmula/tono de tinte, largo de uñas/pestañas, alergias).
+15. **🔄 Reagendar, 🚫 Bloqueos/Festivos, 💎 Abonos 30% y 📥 Excel**: Puedes cambiar fecha/hora de citas sin cancelarles, cerrar días de la semana (ej. domingo), activar hora de almuerzo o bloquear festivos/vacaciones en **Turnos**. Las clientas también pueden reservar varios servicios juntos (**Combo**), pagar un **abono del 30% online** (y tú cobras el saldo restante con **💵 Cobrar Saldo**) y descargar el cierre mensual con **📥 Exportar Mes (Excel/CSV)** en Calendario o Gastos.
+16. **WhatsApp Personal de Mamá**: Al escribirle al bot (+57 312 459 7896) siempre responde como tu Asistente Privado (\`MENU\`, \`HOY\`, \`MAÑANA\`, \`CAJA\`, \`ACEPTAR EFE-101\`, \`PRECIO COT-101 85000\`).
 
 REGLAS DE RESPUESTA:
 - Sé muy amable, clara y concisa (máximo ~180 palabras salvo que te pida un tutorial completo).

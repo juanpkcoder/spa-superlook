@@ -17,6 +17,7 @@ import {
   sendWhatsAppText,
 } from './whatsapp';
 import {
+  findBookingConflict,
   formatBogotaDateTimeReadable,
   getBogotaDayUtcBounds,
   getTodayBogotaYmd,
@@ -67,6 +68,8 @@ export interface CreateCashRequestParams {
   servicio: ServicioRow;
   fechaHoraInicioIso: string;
   fechaHoraFinIso: string;
+  montoTotalOverride?: number;
+  txNoteOverride?: string;
 }
 
 export interface CreateCashRequestResult {
@@ -92,8 +95,11 @@ export async function createCashApprovalRequest(
   params: CreateCashRequestParams
 ): Promise<CreateCashRequestResult> {
   const citaId = crypto.randomUUID();
-  const code = await getNextCashRequestCode(env.DB);
-  const montoTotal = params.servicio.precio_cop;
+  let code = await getNextCashRequestCode(env.DB);
+  const montoTotal =
+    typeof params.montoTotalOverride === 'number' && params.montoTotalOverride > 0
+      ? Math.round(params.montoTotalOverride)
+      : params.servicio.precio_cop;
   const montoReembolso80 = Math.round(montoTotal * 0.8);
   const montoRetencion20 = montoTotal - montoReembolso80;
   const createdAt = new Date().toISOString();
@@ -107,29 +113,12 @@ export async function createCashApprovalRequest(
     wompi_transaction_id, metodo_pago, recordatorio_24h, recordatorio_2h, created_at
   ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, ?13)`;
 
-  try {
-    await env.DB.prepare(insertSql)
-      .bind(
-        citaId,
-        params.clienteNombre,
-        params.clienteTelefono,
-        params.servicio.id,
-        params.fechaHoraInicioIso,
-        params.fechaHoraFinIso,
-        'PENDIENTE_APROBACION',
-        montoTotal,
-        montoReembolso80,
-        code,
-        CASH_PENDING_TX_MARKER,
-        'EFECTIVO',
-        createdAt
-      )
-      .run();
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    // Fallback sin caída si el CHECK constraint antiguo de citas.estado aún no incluye PENDIENTE_APROBACION
-    if (msg.toLowerCase().includes('check') || msg.toLowerCase().includes('constraint')) {
-      estadoAlmacenado = 'PENDIENTE_PAGO';
+  const txMarker = params.txNoteOverride
+    ? `${CASH_PENDING_TX_MARKER} · ${params.txNoteOverride}`
+    : CASH_PENDING_TX_MARKER;
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
       await env.DB.prepare(insertSql)
         .bind(
           citaId,
@@ -138,16 +127,27 @@ export async function createCashApprovalRequest(
           params.servicio.id,
           params.fechaHoraInicioIso,
           params.fechaHoraFinIso,
-          'PENDIENTE_PAGO',
+          estadoAlmacenado,
           montoTotal,
           montoReembolso80,
           code,
-          CASH_PENDING_TX_MARKER,
+          txMarker,
           'EFECTIVO',
           createdAt
         )
         .run();
-    } else {
+      break;
+    } catch (err) {
+      const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+      if (msg.includes('unique') || msg.includes('duplicate') || msg.includes('wompi_reference')) {
+        code = `EFE-${Date.now().toString(36).slice(-4).toUpperCase()}${citaId.slice(0, 2).toUpperCase()}`;
+        continue;
+      }
+      // Fallback sin caída si el CHECK constraint antiguo de citas.estado aún no incluye PENDIENTE_APROBACION
+      if (estadoAlmacenado === 'PENDIENTE_APROBACION' && (msg.includes('check') || msg.includes('constraint'))) {
+        estadoAlmacenado = 'PENDIENTE_PAGO';
+        continue;
+      }
       throw err;
     }
   }
@@ -307,6 +307,20 @@ export async function resolveCashApprovalRequest(
   const viaTag = params.decidedVia || 'PANEL';
 
   if (params.decision === 'APROBAR') {
+    const conflict = await findBookingConflict(
+      env.DB,
+      cita.fecha_hora_inicio,
+      cita.fecha_hora_fin,
+      cita.id,
+      env
+    );
+    if (conflict) {
+      return {
+        ok: false,
+        error: `No se puede aprobar este horario porque ya se cruza con otra cita o bloqueo en agenda (${formatBogotaDateTimeReadable(cita.fecha_hora_inicio)}). Rechaza esta solicitud o coordina otra hora con la clienta.`,
+      };
+    }
+
     await env.DB.prepare(
       `UPDATE citas
        SET estado = 'CONFIRMADA',

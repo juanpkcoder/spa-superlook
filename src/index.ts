@@ -110,6 +110,13 @@ function readMergedEnv(cfEnv: Partial<Env> | undefined): Env {
     ),
   };
 
+  const isWompiProd =
+    merged.WOMPI_PUBLIC_KEY.startsWith('pub_prod_') ||
+    merged.WOMPI_PRIVATE_KEY.startsWith('prv_prod_');
+  if (isWompiProd && merged.WOMPI_BASE_URL.includes('sandbox.wompi.co')) {
+    merged.WOMPI_BASE_URL = 'https://production.wompi.co/v1';
+  }
+
   if (!merged.DB && merged.SUPABASE_URL && merged.SUPABASE_SERVICE_ROLE_KEY) {
     merged.DB = createSupabaseD1Adapter(
       merged.SUPABASE_URL,

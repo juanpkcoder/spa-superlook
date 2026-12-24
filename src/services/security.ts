@@ -52,21 +52,118 @@ export function getClientIp(c: Context<{ Bindings: Env }>): string {
   );
 }
 
+const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
+const aesKeyCache = new Map<string, Promise<CryptoKey>>();
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function hexToBytes(hex: string): Uint8Array | null {
+  const clean = hex.trim().toLowerCase();
+  if (!clean || clean.length % 2 !== 0 || !/^[0-9a-f]+$/.test(clean)) return null;
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function getHmacKey(secret: string): Promise<CryptoKey> {
+  const cached = hmacKeyCache.get(secret);
+  if (cached) return cached;
+  const p = crypto.subtle
+    .importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+    .catch((err) => {
+      hmacKeyCache.delete(secret);
+      throw err;
+    });
+  if (hmacKeyCache.size > 32) {
+    hmacKeyCache.clear();
+  }
+  hmacKeyCache.set(secret, p);
+  return p;
+}
+
+function getAesKeyFromSecret(secret: string): Promise<CryptoKey> {
+  const cached = aesKeyCache.get(secret);
+  if (cached) return cached;
+  const p = crypto.subtle
+    .digest('SHA-256', encoder.encode(`superlook-at-rest:${secret}`))
+    .then((hash) =>
+      crypto.subtle.importKey('raw', hash, { name: 'AES-GCM', length: 256 }, false, [
+        'encrypt',
+        'decrypt',
+      ])
+    )
+    .catch((err) => {
+      aesKeyCache.delete(secret);
+      throw err;
+    });
+  if (aesKeyCache.size > 32) {
+    aesKeyCache.clear();
+  }
+  aesKeyCache.set(secret, p);
+  return p;
+}
+
 /**
- * Genera un HMAC-SHA256 en formato hexadecimal usando Web Crypto API.
+ * Cifra un secreto en reposo usando AES-256-GCM derivado de ADMIN_DASHBOARD_SECRET.
+ * Formato: enc:v1:<iv_hex>:<cipher_hex>
+ */
+export async function encryptSecretAtRest(plain: string, secret: string): Promise<string> {
+  const value = (plain || '').trim();
+  const master = (secret || '').trim();
+  if (!value || !master || value.startsWith('enc:v1:')) return value;
+  const key = await getAesKeyFromSecret(master);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    encoder.encode(value)
+  );
+  return `enc:v1:${bytesToHex(iv)}:${bytesToHex(new Uint8Array(cipher))}`;
+}
+
+/**
+ * Descifra un secreto en reposo cifrado con encryptSecretAtRest.
+ * Mantiene compatibilidad automática con tokens legados en texto plano (ntn_ / secret_).
+ */
+export async function decryptSecretAtRest(stored: string, secret: string): Promise<string> {
+  const value = (stored || '').trim();
+  if (!value) return '';
+  if (!value.startsWith('enc:v1:')) {
+    return value;
+  }
+  const master = (secret || '').trim();
+  if (!master) return '';
+  const parts = value.split(':');
+  if (parts.length !== 4) return '';
+  const iv = hexToBytes(parts[2]);
+  const cipher = hexToBytes(parts[3]);
+  if (!iv || !cipher || iv.length !== 12) return '';
+  try {
+    const key = await getAesKeyFromSecret(master);
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: iv as Uint8Array<ArrayBuffer> },
+      key,
+      cipher as Uint8Array<ArrayBuffer>
+    );
+    return new TextDecoder().decode(plainBuf);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Genera un HMAC-SHA256 en formato hexadecimal usando Web Crypto API (con caché de CryptoKey).
  */
 export async function hmacSha256Hex(secret: string, message: string): Promise<string> {
-  const keyData = encoder.encode(secret);
-  const cryptoKey = await crypto.subtle.importKey(
-    'raw',
-    keyData,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
+  const cryptoKey = await getHmacKey(secret);
   const signatureBuffer = await crypto.subtle.sign('HMAC', cryptoKey, encoder.encode(message));
-  const hashArray = Array.from(new Uint8Array(signatureBuffer));
-  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
+  return bytesToHex(new Uint8Array(signatureBuffer));
 }
 
 /**
@@ -90,11 +187,25 @@ export function getDashboardSigningSecret(env: Env): string {
   return (env.ADMIN_DASHBOARD_SECRET || '').trim();
 }
 
+export function isLocalDevEnv(env: Env): boolean {
+  const url = (env.DASHBOARD_URL || '').toLowerCase();
+  return url.includes('localhost') || url.includes('127.0.0.1');
+}
+
+function requireTokenSigningSecret(env: Env): string {
+  const secret = getDashboardSigningSecret(env);
+  if (secret) return secret;
+  if (isLocalDevEnv(env)) {
+    return 'superlook-local-dev-only-secret';
+  }
+  throw new Error('ADMIN_DASHBOARD_SECRET no está configurado en el servidor.');
+}
+
 /**
  * Genera el token HMAC exclusivo para que una clienta consulte o cancele únicamente su cita.
  */
 export async function generateCitaAccessToken(citaId: string, env: Env): Promise<string> {
-  const secret = getDashboardSigningSecret(env) || 'superlook-dev-fallback-secret-change-in-prod';
+  const secret = requireTokenSigningSecret(env);
   return hmacSha256Hex(secret, `cita:${citaId}`);
 }
 
@@ -107,6 +218,7 @@ export async function verifyCitaAccessToken(
   env: Env
 ): Promise<boolean> {
   if (!citaId || !token) return false;
+  if (!getDashboardSigningSecret(env) && !isLocalDevEnv(env)) return false;
   const expected = await generateCitaAccessToken(citaId, env);
   return timingSafeEqualStr(expected.toLowerCase(), token.trim().toLowerCase());
 }
@@ -129,7 +241,7 @@ export async function buildClientCitaUrl(env: Env, citaId: string): Promise<{
  * una solicitud de pago en efectivo en 1 toque desde WhatsApp sin abrir el dashboard.
  */
 export async function generateAdminActionToken(citaId: string, env: Env): Promise<string> {
-  const secret = getDashboardSigningSecret(env) || 'superlook-dev-fallback-secret-change-in-prod';
+  const secret = requireTokenSigningSecret(env);
   return hmacSha256Hex(secret, `admin-cash-action:${citaId}`);
 }
 
@@ -139,6 +251,7 @@ export async function verifyAdminActionToken(
   env: Env
 ): Promise<boolean> {
   if (!citaId || !token) return false;
+  if (!getDashboardSigningSecret(env) && !isLocalDevEnv(env)) return false;
   const expected = await generateAdminActionToken(citaId, env);
   return timingSafeEqualStr(expected.toLowerCase(), token.trim().toLowerCase());
 }

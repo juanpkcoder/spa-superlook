@@ -166,6 +166,7 @@ export interface QuoteRecord {
   estimado_rango?: string;
   fecha_tentativa?: string;
   media_id?: string;
+  foto_preview_data_url?: string;
   estado: 'PENDIENTE' | 'APROBADA' | 'RECHAZADA';
   precio_aprobado_cop?: number;
   nota_mama?: string;
@@ -185,34 +186,85 @@ export interface ParsedAdminQuoteCommand {
   note?: string;
 }
 
-async function readQuotesStore(env: Env): Promise<QuotesStorePayload> {
-  const row = await env.DB.prepare(
-    'SELECT historial_json FROM chat_sesiones WHERE telefono = ?1'
-  )
-    .bind(QUOTES_STORAGE_KEY)
-    .first<Pick<ChatSesionRow, 'historial_json'>>();
+import { ensurePlatformTables } from './db-init';
 
-  if (!row?.historial_json) {
-    return { seq: 100, quotes: [] };
-  }
+const migratedQuotesDbs = new WeakSet<object>();
+
+async function ensureQuotesMigrated(env: Env): Promise<void> {
+  await ensurePlatformTables(env);
+  const dbKey = env.DB as unknown as object;
+  if (migratedQuotesDbs.has(dbKey)) return;
+
   try {
-    const parsed = JSON.parse(row.historial_json) as Partial<QuotesStorePayload>;
-    return {
-      seq: typeof parsed.seq === 'number' && parsed.seq >= 100 ? parsed.seq : 100,
-      quotes: Array.isArray(parsed.quotes) ? parsed.quotes : [],
-    };
-  } catch {
-    return { seq: 100, quotes: [] };
+    const legacy = await env.DB.prepare(
+      'SELECT historial_json FROM chat_sesiones WHERE telefono = ?1'
+    )
+      .bind(QUOTES_STORAGE_KEY)
+      .first<Pick<ChatSesionRow, 'historial_json'>>();
+
+    if (legacy?.historial_json) {
+      const parsed = JSON.parse(legacy.historial_json) as Partial<QuotesStorePayload>;
+      const items = Array.isArray(parsed.quotes) ? parsed.quotes : [];
+      for (const q of items) {
+        if (!q?.code) continue;
+        const createdAt = String(q.created_at || new Date().toISOString());
+        await env.DB.prepare(
+          `INSERT INTO cotizaciones (code, payload_json, estado, cliente_telefono, created_at, updated_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+           ON CONFLICT(code) DO NOTHING`
+        )
+          .bind(
+            String(q.code).toUpperCase(),
+            JSON.stringify(q),
+            String(q.estado || 'PENDIENTE'),
+            q.cliente_telefono || null,
+            createdAt,
+            String(q.approved_at || createdAt)
+          )
+          .run();
+      }
+    }
+    migratedQuotesDbs.add(dbKey);
+  } catch (err) {
+    console.error('[Cotizaciones] Aviso en migración automática:', err);
   }
 }
 
-async function saveQuotesStore(env: Env, store: QuotesStorePayload): Promise<void> {
-  const trimmed: QuotesStorePayload = {
-    seq: store.seq,
-    quotes: store.quotes.slice(0, 80),
-  };
-  const nowIso = new Date().toISOString();
+async function generateNextQuoteCode(env: Env): Promise<string> {
+  let seq = 100;
+  try {
+    const row = await env.DB.prepare(
+      'SELECT historial_json FROM chat_sesiones WHERE telefono = ?1'
+    )
+      .bind(QUOTES_STORAGE_KEY)
+      .first<Pick<ChatSesionRow, 'historial_json'>>();
+    if (row?.historial_json) {
+      const parsed = JSON.parse(row.historial_json) as Partial<QuotesStorePayload>;
+      if (typeof parsed.seq === 'number' && parsed.seq >= 100) {
+        seq = parsed.seq;
+      }
+    }
+  } catch {
+    // Continuar con contador base
+  }
 
+  try {
+    const existingCodes = await env.DB.prepare(
+      'SELECT code FROM cotizaciones ORDER BY created_at DESC LIMIT 200'
+    ).all<{ code: string }>();
+    for (const r of existingCodes.results || []) {
+      const m = String(r.code || '').match(/^COT-(\d+)$/i);
+      if (m) {
+        const num = Number(m[1]);
+        if (Number.isFinite(num) && num > seq) seq = num;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const nextSeq = seq + 1;
+  const nowIso = new Date().toISOString();
   await env.DB.prepare(
     `INSERT INTO chat_sesiones (telefono, historial_json, updated_at)
      VALUES (?1, ?2, ?3)
@@ -220,13 +272,51 @@ async function saveQuotesStore(env: Env, store: QuotesStorePayload): Promise<voi
        historial_json = excluded.historial_json,
        updated_at = excluded.updated_at`
   )
-    .bind(QUOTES_STORAGE_KEY, JSON.stringify(trimmed), nowIso)
+    .bind(QUOTES_STORAGE_KEY, JSON.stringify({ seq: nextSeq, quotes: [] }), nowIso)
+    .run()
+    .catch(() => {});
+
+  return `COT-${nextSeq}`;
+}
+
+async function saveQuoteRow(env: Env, quote: QuoteRecord): Promise<void> {
+  const updatedAt = quote.approved_at || new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO cotizaciones (code, payload_json, estado, cliente_telefono, created_at, updated_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+     ON CONFLICT(code) DO UPDATE SET
+       payload_json = excluded.payload_json,
+       estado = excluded.estado,
+       cliente_telefono = excluded.cliente_telefono,
+       updated_at = excluded.updated_at`
+  )
+    .bind(
+      quote.code.toUpperCase(),
+      JSON.stringify(quote),
+      quote.estado,
+      quote.cliente_telefono || null,
+      quote.created_at,
+      updatedAt
+    )
     .run();
 }
 
 export async function listQuotes(env: Env): Promise<QuoteRecord[]> {
-  const store = await readQuotesStore(env);
-  return store.quotes;
+  await ensureQuotesMigrated(env);
+  const { results } = await env.DB.prepare(
+    'SELECT payload_json FROM cotizaciones ORDER BY created_at DESC LIMIT 250'
+  ).all<{ payload_json: string }>();
+
+  const out: QuoteRecord[] = [];
+  for (const row of results || []) {
+    try {
+      const parsed = JSON.parse(row.payload_json) as QuoteRecord;
+      if (parsed && parsed.code) out.push(parsed);
+    } catch {
+      // Omitir filas corruptas
+    }
+  }
+  return out;
 }
 
 /**
@@ -276,16 +366,22 @@ export async function createQuoteAndNotifyAdmin(
     estimadoRango?: string;
     fechaTentativa?: string;
     mediaId?: string;
+    fotoPreviewDataUrl?: string;
   }
 ): Promise<QuoteRecord> {
-  const store = await readQuotesStore(env);
-  const nextSeq = store.seq + 1;
-  const code = `COT-${nextSeq}`;
+  await ensureQuotesMigrated(env);
   const fullPhone = normalizeWhatsAppPhone(input.clienteTelefono);
   const nowIso = new Date().toISOString();
   const mantenimientoPara = input.mantenimientoPara?.trim() || undefined;
+  const safePreview =
+    input.fotoPreviewDataUrl &&
+    input.fotoPreviewDataUrl.startsWith('data:image/') &&
+    input.fotoPreviewDataUrl.length < 180_000
+      ? input.fotoPreviewDataUrl
+      : undefined;
 
-  const quote: QuoteRecord = {
+  let code = await generateNextQuoteCode(env);
+  let quote: QuoteRecord = {
     code,
     origen: input.origen,
     cliente_nombre: (input.clienteNombre || 'Clienta').trim(),
@@ -303,13 +399,38 @@ export async function createQuoteAndNotifyAdmin(
     estimado_rango: input.estimadoRango?.trim() || undefined,
     fecha_tentativa: input.fechaTentativa?.trim() || undefined,
     media_id: input.mediaId?.trim() || undefined,
+    foto_preview_data_url: safePreview,
     estado: 'PENDIENTE',
     created_at: nowIso,
   };
 
-  store.seq = nextSeq;
-  store.quotes.unshift(quote);
-  await saveQuotesStore(env, store);
+  // Reintentar con sufijo único si dos solicitudes concurrentes obtuvieron el mismo código
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const insertRes = await env.DB.prepare(
+        `INSERT INTO cotizaciones (code, payload_json, estado, cliente_telefono, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(code) DO NOTHING`
+      )
+        .bind(
+          quote.code,
+          JSON.stringify(quote),
+          quote.estado,
+          quote.cliente_telefono || null,
+          quote.created_at,
+          quote.created_at
+        )
+        .run();
+      if ((insertRes.meta?.changes ?? 1) > 0) {
+        break;
+      }
+      code = `COT-${Date.now().toString(36).slice(-4).toUpperCase()}${attempt + 1}`;
+      quote = { ...quote, code };
+    } catch {
+      code = `COT-${Date.now().toString(36).slice(-4).toUpperCase()}${crypto.randomUUID().slice(0, 2).toUpperCase()}`;
+      quote = { ...quote, code };
+    }
+  }
 
   if (getAuthorizedAdminPhones(env).length > 0) {
     const isMaint =
@@ -319,7 +440,8 @@ export async function createQuoteAndNotifyAdmin(
       ? `${formatCOP(quote.estimado_cop)}${quote.estimado_rango ? ` (${quote.estimado_rango})` : ''}`
       : quote.estimado_rango || 'Pendiente de tu valoración';
 
-    const headerEmoji = quote.media_id ? (isMaint ? '📸🛠️' : '📸💅') : isMaint ? '🛠️✨' : '💅✨';
+    const hasPhoto = Boolean(quote.media_id || quote.foto_preview_data_url);
+    const headerEmoji = hasPhoto ? (isMaint ? '📸🛠️' : '📸💅') : isMaint ? '🛠️✨' : '💅✨';
     const serviceSuffix =
       quote.servicio_nombre &&
       quote.servicio_nombre.toLowerCase() !== quote.categoria.toLowerCase()
@@ -334,6 +456,9 @@ export async function createQuoteAndNotifyAdmin(
       (quote.analisis_ia ? `• *Análisis visual IA:* ${quote.analisis_ia}\n` : '') +
       `• *Precio sugerido Bot:* ${sugeridoTxt}\n` +
       (quote.fecha_tentativa ? `• *Fecha tentativa:* ${quote.fecha_tentativa}\n` : '') +
+      (quote.foto_preview_data_url && !quote.media_id
+        ? `• *Foto adjunta en web:* visible en tu pestaña Cotizaciones del Panel\n`
+        : '') +
       `\n👇 *Responde aquí para aprobar y avisar a la clienta:*\n` +
       (quote.estimado_cop
         ? `✅ *APROBAR ${code}*  (aprueba ${formatCOP(quote.estimado_cop)})\n`
@@ -467,15 +592,33 @@ export async function resolveQuoteAndNotifyClient(
     notaMama?: string;
   }
 ): Promise<{ ok: boolean; quote?: QuoteRecord; error?: string }> {
-  const store = await readQuotesStore(env);
+  await ensureQuotesMigrated(env);
   let quote: QuoteRecord | undefined;
 
   if (params.code) {
-    quote = store.quotes.find(
-      (q) => q.code.toUpperCase() === params.code!.toUpperCase()
-    );
+    const row = await env.DB.prepare(
+      'SELECT payload_json FROM cotizaciones WHERE UPPER(code) = UPPER(?1) LIMIT 1'
+    )
+      .bind(params.code)
+      .first<{ payload_json: string }>();
+    if (row?.payload_json) {
+      try {
+        quote = JSON.parse(row.payload_json) as QuoteRecord;
+      } catch {
+        quote = undefined;
+      }
+    }
   } else {
-    quote = store.quotes.find((q) => q.estado === 'PENDIENTE');
+    const row = await env.DB.prepare(
+      `SELECT payload_json FROM cotizaciones WHERE estado = 'PENDIENTE' ORDER BY created_at DESC LIMIT 1`
+    ).first<{ payload_json: string }>();
+    if (row?.payload_json) {
+      try {
+        quote = JSON.parse(row.payload_json) as QuoteRecord;
+      } catch {
+        quote = undefined;
+      }
+    }
   }
 
   if (!quote) {
@@ -493,7 +636,7 @@ export async function resolveQuoteAndNotifyClient(
     quote.estado = 'RECHAZADA';
     quote.nota_mama = params.notaMama?.trim() || 'Por el momento no podemos realizar ese diseño específico.';
     quote.approved_at = nowIso;
-    await saveQuotesStore(env, store);
+    await saveQuoteRow(env, quote);
 
     if (quote.cliente_telefono) {
       const clientRejectMsg =
@@ -524,7 +667,7 @@ export async function resolveQuoteAndNotifyClient(
   quote.precio_aprobado_cop = finalPriceCop;
   quote.nota_mama = params.notaMama?.trim() || undefined;
   quote.approved_at = nowIso;
-  await saveQuotesStore(env, store);
+  await saveQuoteRow(env, quote);
 
   const reembolso80 = Math.round(finalPriceCop * 0.8);
   const retencion20 = finalPriceCop - reembolso80;

@@ -1,4 +1,137 @@
 /**
+ * Escapa un valor JS como literal SQL seguro de PostgreSQL en una sola pasada.
+ */
+function formatSqlLiteral(value: unknown): string {
+  if (value === null || value === undefined) return 'NULL';
+  if (typeof value === 'boolean') return value ? '1' : '0';
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : 'NULL';
+  }
+  if (typeof value === 'bigint') return value.toString();
+
+  const raw =
+    typeof value === 'string'
+      ? value
+      : (() => {
+          try {
+            return JSON.stringify(value);
+          } catch {
+            return String(value);
+          }
+        })();
+
+  const sanitized = raw.replace(/\u0000/g, '');
+  if (sanitized.includes('\\')) {
+    return `E'${sanitized.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
+  }
+  return `'${sanitized.replace(/'/g, "''")}'`;
+}
+
+/**
+ * Sustituye placeholders `?N` (1-indexed) y `?` posicionales en UNA SOLA PASADA,
+ * respetando literales SQL entrecomillados ('...') y comentarios (-- y /* ... *\/).
+ * Esto elimina la colisión e inyección SQL cuando un parámetro contiene texto como "?1".
+ */
+export function bindSqlSinglePass(sql: string, params: unknown[] = []): string {
+  if (!params || params.length === 0) return sql;
+
+  let out = '';
+  let i = 0;
+  let posCursor = 0;
+  const len = sql.length;
+
+  while (i < len) {
+    const ch = sql[i];
+    const next = i + 1 < len ? sql[i + 1] : '';
+
+    // Comentario de línea: -- ... \n
+    if (ch === '-' && next === '-') {
+      const nl = sql.indexOf('\n', i + 2);
+      if (nl === -1) {
+        out += sql.slice(i);
+        break;
+      }
+      out += sql.slice(i, nl + 1);
+      i = nl + 1;
+      continue;
+    }
+
+    // Comentario de bloque: /* ... */
+    if (ch === '/' && next === '*') {
+      const end = sql.indexOf('*/', i + 2);
+      if (end === -1) {
+        out += sql.slice(i);
+        break;
+      }
+      out += sql.slice(i, end + 2);
+      i = end + 2;
+      continue;
+    }
+
+    // Literal de cadena SQL: '...' (con escapes '')
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < len) {
+        if (sql[j] === "'") {
+          if (j + 1 < len && sql[j + 1] === "'") {
+            j += 2;
+            continue;
+          }
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += sql.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    // Identificador entre comillas dobles: "..."
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < len) {
+        if (sql[j] === '"') {
+          if (j + 1 < len && sql[j + 1] === '"') {
+            j += 2;
+            continue;
+          }
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += sql.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    // Placeholder numerado (?1, ?2, ?10...) o posicional (?)
+    if (ch === '?') {
+      let j = i + 1;
+      while (j < len && sql.charCodeAt(j) >= 48 && sql.charCodeAt(j) <= 57) {
+        j += 1;
+      }
+      if (j > i + 1) {
+        const idx = Number(sql.slice(i + 1, j)) - 1;
+        out += idx >= 0 && idx < params.length ? formatSqlLiteral(params[idx]) : 'NULL';
+        i = j;
+        continue;
+      }
+      out += posCursor < params.length ? formatSqlLiteral(params[posCursor]) : 'NULL';
+      posCursor += 1;
+      i += 1;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+/**
  * Adaptador compatible con la interfaz D1Database de Cloudflare Workers
  * respaldado por Supabase PostgreSQL (vía RPC `public.d1_exec` sobre HTTPS fetch).
  * Permite que el mismo código Hono funcione sin cambios tanto en Cloudflare Workers + D1
@@ -14,6 +147,8 @@ export function createSupabaseD1Adapter(
     sql: string,
     params: unknown[]
   ): Promise<{ results: unknown[]; changes: number; last_row_id: number }> {
+    const boundSql = bindSqlSinglePass(sql, params);
+
     const response = await fetch(`${cleanUrl}/rest/v1/rpc/d1_exec`, {
       method: 'POST',
       headers: {
@@ -22,8 +157,8 @@ export function createSupabaseD1Adapter(
         Authorization: `Bearer ${supabaseServiceRoleKey}`,
       },
       body: JSON.stringify({
-        sql_query: sql,
-        sql_params: params,
+        sql_query: boundSql,
+        sql_params: [],
       }),
     });
 
